@@ -393,7 +393,7 @@ export function startHub(config: Partial<HubConfig> = {}, log: HubLogger = conso
       mcp.notify(oneStreamPer(`task:${peer}`, sessions), SSE_METHOD, { level: 'info', logger: 'bridge', data })
     }
   }
-  // Persistence: one debounced saver covers both stores — the legacy JSON
+  // Persistence: one synchronous saver covers both stores — the legacy JSON
   // roster (stateFile) and the SQLite state DB (db). Either may be absent
   // (programmatic default); the CLI opts both in by default.
   let saveTimer: NodeJS.Timeout | undefined
@@ -413,18 +413,17 @@ export function startHub(config: Partial<HubConfig> = {}, log: HubLogger = conso
       try {
         dbStore.flush({ mailboxes: hub.exportMailboxes(), profiles: hub.exportProfiles(), groups: hub.exportGroups(), tasks: hub.exportTasks() })
       } catch (error) {
-        log.warn(`sqlite flush failed: ${(error as Error).message}`)
+        // Crash so the supervisor restarts from the last committed state
+        // instead of serving (and acking) writes that are not durable.
+        log.warn(`sqlite flush failed (${(error as Error).message}); exiting for supervisor restart`)
+        process.exit(1)
       }
     }
   }
   const scheduleSave = (): void => {
     if (resolved.stateFile === undefined && dbStore === undefined) return
-    if (saveTimer !== undefined) return
-    saveTimer = setTimeout(() => {
-      saveTimer = undefined
-      flushSaves()
-    }, 500)
-    saveTimer.unref?.()
+    // PoC hardening: flush synchronously so a send is durable before its ack.
+    flushSaves()
   }
   /** Filled in once the herdr adapter exists (see below); the task hook only
    *  ever fires while the hub is already serving. */
@@ -634,8 +633,10 @@ export function startHub(config: Partial<HubConfig> = {}, log: HubLogger = conso
         dbDirty = true
       }
     } catch (error) {
-      dbStore = undefined
-      log.warn(`sqlite state unavailable (${(error as Error).message}); running memory-only`)
+      // A configured database that cannot be opened must not silently downgrade
+      // to memory-only: accepted messages would be lost on restart.
+      log.warn(`sqlite state unavailable (${(error as Error).message}); refusing to start`)
+      process.exit(1)
     }
   }
   if (dbStore === undefined && resolved.stateFile !== undefined) {

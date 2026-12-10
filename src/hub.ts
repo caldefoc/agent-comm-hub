@@ -2714,13 +2714,6 @@ export class AgentHub {
     // is one send, and `received` is counted per recipient inside deliver().
     this.bumpTraffic(from, 'sent')
     if (kind === 'ack') this.bumpTraffic(from, 'acked')
-    // Record ONCE per message at send time (not once per recipient): broadcast
-    // and group fan-out used to call remember() inside every deliver(), which
-    // duplicated history rows and multi-fired onMessage/pushRelay. Recording
-    // here also means manager SSE sees traffic when it is SENT — not when a
-    // recipient's waiter finally drains it (the desktop "only after the other
-    // agent picks it up" lag).
-    this.remember(message)
     return message
   }
 
@@ -2731,20 +2724,28 @@ export class AgentHub {
       for (const peer of this.audience()) {
         if (peer !== message.from) this.deliver(peer, message)
       }
-      return
-    }
-    const group = this.groups.get(message.to)
-    if (group !== undefined) {
-      for (const member of group.members) {
-        if (member !== message.from) this.deliver(member, message)
+    } else {
+      const group = this.groups.get(message.to)
+      if (group !== undefined) {
+        for (const member of group.members) {
+          if (member !== message.from) this.deliver(member, message)
+        }
+      } else {
+        this.deliver(message.to, message)
       }
-      return
     }
-    this.deliver(message.to, message)
+    // Record ONCE per message (not once per recipient: fan-out used to call
+    // remember() inside every deliver(), duplicating history rows), and only
+    // AFTER fan-out: onMessage may flush persistence synchronously, and that
+    // snapshot must already contain this message in its mailbox — otherwise a
+    // crash right after the send's ack loses the message it acknowledged.
+    // Manager SSE still sees traffic at SEND time, not when a recipient's
+    // waiter finally drains it.
+    this.remember(message)
   }
 
   /** Queue or hand off a message; wake the first matching waiter for its target.
-   *  History / onMessage are recorded by the caller (route / sendToGroup) —
+   *  History / onMessage are recorded by the caller (dispatch) —
    *  exactly once per message, never per fan-out target. */
   private deliver(target: string, message: BridgeMessage): void {
     this.bumpTraffic(target, 'received')
