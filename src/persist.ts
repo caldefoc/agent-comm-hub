@@ -129,8 +129,23 @@ export class SQLiteStateStore {
     this.buffer.push(message)
   }
 
-  /** Insert buffered messages and re-snapshot mailboxes/profiles/groups/tasks. */
+  /** Insert buffered messages and re-snapshot mailboxes/profiles/groups/tasks.
+   *  One transaction: a failed flush rolls back instead of leaving the
+   *  snapshot tables half-replaced. Buffered history rows spliced before a
+   *  rollback are lost from the buffer — callers treat a flush failure as
+   *  fatal and restart from the last committed state. */
   flush(snapshot: { mailboxes: Record<string, BridgeMessage[]>; profiles: PeerProfile[]; groups: GroupState[]; tasks: TaskRecord[] }): void {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.flushInner(snapshot)
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  private flushInner(snapshot: { mailboxes: Record<string, BridgeMessage[]>; profiles: PeerProfile[]; groups: GroupState[]; tasks: TaskRecord[] }): void {
     const insert = this.db.prepare(
       'INSERT INTO messages (id, from_peer, to_peer, kind, content, ref, channel, thread_id, ts, hop, mseq, expires_at, priority) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     )
