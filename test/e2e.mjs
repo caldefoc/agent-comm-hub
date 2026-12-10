@@ -437,7 +437,13 @@ try {
     stopProc(hubE.child)
   }
 } finally {
-  rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 })
+  // Windows can keep SQLite handles of a killed child open past maxRetries;
+  // a failed temp cleanup must not mask the real check summary.
+  try {
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 })
+  } catch (error) {
+    console.log(`warning: temp cleanup failed (${error.code}); leaving ${tmp}`)
+  }
 }
 
 console.log(`\n${checks - failures}/${checks} checks passed`)
