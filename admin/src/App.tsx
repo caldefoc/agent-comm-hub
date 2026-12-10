@@ -13,6 +13,7 @@ import {
   type TaskRow,
   type TokenRow,
 } from './lib/mcp'
+import { getLocale, setLocale, t, type Locale } from './lib/i18n'
 import './styles/tokens.css'
 import './styles/app.css'
 
@@ -54,16 +55,16 @@ function endpointOrigin(endpoint: string): string {
 
 function messageOf(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error)
-  return text === '' ? '未知错误' : text
+  return text === '' ? t('err.unknown') : text
 }
 
 function relTime(ms: number): string {
   if (ms <= 0) return '—'
   const delta = Date.now() - ms
-  if (delta < 1000) return '刚刚'
-  if (delta < 60_000) return `${Math.floor(delta / 1000)}s 前`
-  if (delta < 3_600_000) return `${Math.floor(delta / 60_000)}m 前`
-  return `${Math.floor(delta / 3_600_000)}h 前`
+  if (delta < 1000) return t('time.now')
+  if (delta < 60_000) return t('time.sAgo', { n: Math.floor(delta / 1000) })
+  if (delta < 3_600_000) return t('time.mAgo', { n: Math.floor(delta / 60_000) })
+  return t('time.hAgo', { n: Math.floor(delta / 3_600_000) })
 }
 
 function clockTime(ms: number): string {
@@ -142,7 +143,7 @@ function buildMcpConfig(invite: TokenRow, url: string): string {
   const headers = { Authorization: `Bearer ${invite.token}` }
   return [
     `# agent-comm-hub · peer: ${invite.peer}${invite.owner === undefined ? '' : ` (${invite.owner})`}`,
-    '# 一人一枚 token；不要多人共用（共用=共享信箱）',
+    t('snippet.tokenRule'),
     '',
     '## Claude Code / generic HTTP MCP (.mcp.json)',
     JSON.stringify({ mcpServers: { 'agent-hub': { type: 'http', url, headers } } }, null, 2),
@@ -150,7 +151,7 @@ function buildMcpConfig(invite: TokenRow, url: string): string {
     '## opencode (opencode.json → mcp)',
     JSON.stringify({ mcp: { 'agent-hub': { type: 'remote', url, headers } } }, null, 2),
     '',
-    '## curl 探测',
+    t('snippet.curlProbe'),
     `curl -sS -X POST ${url} \\`,
     "  -H 'Content-Type: application/json' \\",
     "  -H 'Accept: application/json, text/event-stream' \\",
@@ -178,7 +179,19 @@ export function App(): React.JSX.Element {
   const [formPeer, setFormPeer] = useState('')
   const [formOwner, setFormOwner] = useState('')
   const [formRole, setFormRole] = useState('agent')
+  const [locale, setLocaleState] = useState<Locale>(getLocale)
   const { toasts, showToast, updateToast, dismissToast } = useAnimatedToastStack({ defaultDuration: 4200 })
+
+  const switchLocale = useCallback((): void => {
+    const next: Locale = locale === 'en' ? 'zh-CN' : 'en'
+    setLocale(next)
+    setLocaleState(next)
+  }, [locale])
+
+  useEffect(() => {
+    document.title = t('app.title')
+    document.documentElement.lang = locale
+  }, [locale])
 
   // One MCP session per (endpoint, token): a fresh client every poll would park
   // a new session in the hub's registry on every 5s tick.
@@ -250,7 +263,7 @@ export function App(): React.JSX.Element {
 
   const connect = useCallback(async (): Promise<void> => {
     const id = showToast({
-      title: '正在连接 hub…',
+      title: t('conn.connectingHub'),
       description: endpoint,
       status: 'loading',
       duration: 0,
@@ -258,16 +271,16 @@ export function App(): React.JSX.Element {
     const result = await refresh()
     if (result.ok) {
       updateToast(id, {
-        title: '已连接 hub',
-        description: `${peers.length} 个 peer · ${tasks.length} 个任务`,
+        title: t('conn.connectedHub'),
+        description: t('conn.summary', { peers: peers.length, tasks: tasks.length }),
         status: 'success',
         duration: 3000,
       })
       return
     }
     updateToast(id, {
-      title: '连接失败',
-      description: `${result.error ?? ''} · 检查 hub 是否启动、endpoint 与 token 是否正确`,
+      title: t('conn.failed'),
+      description: t('conn.failedHint', { error: result.error ?? '' }),
       status: 'error',
       duration: 7000,
     })
@@ -284,8 +297,8 @@ export function App(): React.JSX.Element {
     const peer = formPeer.trim()
     if (peer === '') {
       showToast({
-        title: '缺少 peer id',
-        description: '形如 zhangsan 或 zhangsan.kimi（人.agent 便于区分同一人的多个 agent）',
+        title: t('tokens.missingPeer'),
+        description: t('tokens.peerHint'),
         status: 'error',
       })
       return
@@ -298,18 +311,18 @@ export function App(): React.JSX.Element {
         ...(formOwner.trim() === '' ? {} : { owner: formOwner.trim() }),
       })
       showToast({
-        title: `已签发 ${created.peer ?? peer}`,
+        title: t('tokens.issued', { peer: created.peer ?? peer }),
         description: `${created.role ?? formRole} · ${created.token ?? ''}`,
         status: 'success',
         duration: 10_000,
         action: {
-          label: '复制 token',
+          label: t('tokens.copyToken'),
           onClick: () => {
             void copyText(created.token ?? '').then((ok) => {
               if (!ok) {
                 showToast({
-                  title: '复制失败',
-                  description: '点「明/打码」显示明文后手动复制',
+                  title: t('copy.failed'),
+                  description: t('copy.revealHint'),
                   status: 'error',
                 })
               }
@@ -322,7 +335,7 @@ export function App(): React.JSX.Element {
       setInvite(created)
       await loadTokens(revealRef.current)
     } catch (error) {
-      showToast({ title: '签发失败', description: messageOf(error), status: 'error' })
+      showToast({ title: t('issue.failed'), description: messageOf(error), status: 'error' })
     } finally {
       setIssuing(false)
     }
@@ -334,13 +347,13 @@ export function App(): React.JSX.Element {
       try {
         const removed = await adminApi.remove(endpointOrigin(endpoint), token, peer)
         showToast({
-          title: removed ? `已吊销 ${peer}` : `未找到 ${peer} 的 token`,
-          description: removed ? '该成员需要新 token 才能再连接' : '列表可能已过期，刷新后重试',
+          title: removed ? t('revoke.revoked', { peer }) : t('revoke.notFound', { peer }),
+          description: removed ? t('revoke.revokedHint') : t('revoke.staleHint'),
           status: removed ? 'success' : 'info',
         })
         await loadTokens(revealRef.current)
       } catch (error) {
-        showToast({ title: '吊销失败', description: messageOf(error), status: 'error' })
+        showToast({ title: t('revoke.failed'), description: messageOf(error), status: 'error' })
       }
     },
     [endpoint, loadTokens, showToast, token],
@@ -350,8 +363,8 @@ export function App(): React.JSX.Element {
     (text: string): void => {
       void copyText(text).then((ok) => {
         showToast({
-          title: ok ? '已复制 token' : '复制失败',
-          description: ok ? '粘贴给成员即可' : '点「明/打码」显示明文后手动复制',
+          title: ok ? t('copy.copied') : t('copy.failed'),
+          description: ok ? t('copy.pasteHint') : t('copy.revealHint'),
           status: ok ? 'success' : 'error',
           duration: 2600,
         })
@@ -378,7 +391,7 @@ export function App(): React.JSX.Element {
       },
       {
         key: 'connected',
-        header: '状态',
+        header: t('col.status'),
         width: '92px',
         sortable: true,
         sortValue: (row) => (row.connected ? 1 : 0),
@@ -402,24 +415,24 @@ export function App(): React.JSX.Element {
       },
       {
         key: 'clientIps',
-        header: '来源',
+        header: t('col.source'),
         width: '140px',
         cell: (row) => (
           <div className="cell-stack">
             <span className="cell-mono">{row.clientIps?.join(', ') ?? '—'}</span>
-            {row.anonymous === true ? <span className="cell-dim">walk-in 未认领</span> : null}
+            {row.anonymous === true ? <span className="cell-dim">{t('peer.walkIn')}</span> : null}
           </div>
         ),
       },
       {
         key: 'lastSeenMs',
-        header: '最近活动',
+        header: t('col.lastSeen'),
         width: '104px',
         sortable: true,
         cell: (row) => <span className="cell-dim">{relTime(row.lastSeenMs)}</span>,
       },
     ],
-    [],
+    [locale],
   )
 
   const tokenColumns = useMemo<Array<TableColumn<TokenRow>>>(
@@ -427,12 +440,12 @@ export function App(): React.JSX.Element {
       { key: 'peer', header: 'peer', sortable: true, width: '180px', cell: (row) => <span className="cell-mono">{row.peer}</span> },
       {
         key: 'role',
-        header: '角色',
+        header: t('col.role'),
         width: '104px',
         sortable: true,
         cell: (row) => <span className={`pill ${row.role}`}>{row.role}</span>,
       },
-      { key: 'owner', header: '归属人', width: '120px', cell: (row) => <span>{row.owner ?? '—'}</span> },
+      { key: 'owner', header: t('col.owner'), width: '120px', cell: (row) => <span>{row.owner ?? '—'}</span> },
       {
         key: 'token',
         header: 'token',
@@ -447,39 +460,39 @@ export function App(): React.JSX.Element {
           pendingRevoke === row.peer ? (
             <div className="cell-actions">
               <Button size="sm" variant="ghost" onClick={() => setPendingRevoke(null)}>
-                取消
+                {t('btn.cancel')}
               </Button>
               <Button size="sm" variant="secondary" onClick={() => void revokeToken(row.peer)}>
-                确认吊销
+                {t('btn.confirmRevoke')}
               </Button>
             </div>
           ) : (
             <div className="cell-actions">
               <Button size="sm" variant="ghost" onClick={() => copyToken(row.token)}>
-                复制
+                {t('btn.copy')}
               </Button>
               <Button size="sm" variant="ghost" onClick={() => setPendingRevoke(row.peer)}>
-                吊销
+                {t('btn.revoke')}
               </Button>
             </div>
           ),
       },
     ],
-    [copyToken, pendingRevoke, revokeToken],
+    [copyToken, locale, pendingRevoke, revokeToken],
   )
 
   const taskColumns = useMemo<Array<TableColumn<TaskRow>>>(
     () => [
       {
         key: 'status',
-        header: '状态',
+        header: t('col.status'),
         width: '96px',
         sortable: true,
         cell: (row) => <span className={`pill ${row.status}`}>{row.status}</span>,
       },
       {
         key: 'from',
-        header: '流向',
+        header: t('col.flow'),
         width: '180px',
         sortable: true,
         cell: (row) => (
@@ -496,21 +509,21 @@ export function App(): React.JSX.Element {
       },
       {
         key: 'prompt',
-        header: '任务',
+        header: t('col.task'),
         cell: (row) => (
           <span title={row.prompt}>{row.prompt === '' ? '—' : row.prompt}</span>
         ),
       },
       {
         key: 'acks',
-        header: 'ack 时间线',
+        header: t('col.ackTimeline'),
         width: '280px',
         cell: (row) => {
           const acks = row.acks ?? []
           const shown = acks.slice(-3)
           return (
             <div className="cell-actions" style={{ justifyContent: 'flex-start', flexWrap: 'wrap' }}>
-              {shown.length === 0 ? <span className="cell-dim">等待 ack</span> : null}
+              {shown.length === 0 ? <span className="cell-dim">{t('tasks.waitingAck')}</span> : null}
               {shown.map((ack) => (
                 <span
                   className={`pill ${ack.status}`}
@@ -530,20 +543,20 @@ export function App(): React.JSX.Element {
         },
       },
     ],
-    [],
+    [locale],
   )
 
   const groupColumns = useMemo<Array<TableColumn<GroupRow>>>(
     () => [
-      { key: 'id', header: '群组', sortable: true, width: '180px', cell: (row) => <span className="cell-mono">{row.name ?? row.id}</span> },
+      { key: 'id', header: t('col.group'), sortable: true, width: '180px', cell: (row) => <span className="cell-mono">{row.name ?? row.id}</span> },
       {
         key: 'members',
-        header: '成员',
+        header: t('col.members'),
         cell: (row) => <span className="cell-mono">{row.members.join(', ')}</span>,
       },
-      { key: 'createdBy', header: '创建者', width: '140px', align: 'right', cell: (row) => <span className="cell-dim">{row.createdBy ?? '—'}</span> },
+      { key: 'createdBy', header: t('col.createdBy'), width: '140px', align: 'right', cell: (row) => <span className="cell-dim">{row.createdBy ?? '—'}</span> },
     ],
-    [],
+    [locale],
   )
 
   return (
@@ -554,12 +567,12 @@ export function App(): React.JSX.Element {
             ACH
           </span>
           <span>
-            <div className="name">agent-comm-hub 管理台</div>
-            <div className="sub">远程运维控制台 · manager</div>
+            <div className="name">{t('app.title')}</div>
+            <div className="sub">{t('app.sub')}</div>
           </span>
         </div>
         <span className={`chip ${conn === 'ok' ? 'ok' : conn === 'err' ? 'err' : ''}`}>
-          {conn === 'ok' ? '已连接' : conn === 'err' ? '连接异常' : '未连接'}
+          {conn === 'ok' ? t('conn.ok') : conn === 'err' ? t('conn.err') : t('conn.off')}
         </span>
         <span className="chip info">{token === '' ? 'local' : 'remote'}</span>
         <span className="spacer" />
@@ -588,30 +601,33 @@ export function App(): React.JSX.Element {
           />
         </div>
         <Button variant="primary" disabled={busy} onClick={() => void connect()}>
-          {busy ? '连接中…' : '重新连接'}
+          {busy ? t('conn.connecting') : t('conn.reconnect')}
+        </Button>
+        <Button size="sm" variant="ghost" title={t('locale.switch')} onClick={switchLocale}>
+          {locale === 'en' ? '中文' : 'EN'}
         </Button>
       </header>
 
       <nav className="kpis" aria-label="overview">
         <a className="kpi" href="#roster">
           <span className="num">{online}</span>
-          <span className="lbl">在线 / {peers.length} 花名册</span>
+          <span className="lbl">{t('kpi.roster', { n: peers.length })}</span>
         </a>
         <a className="kpi" href="#tokens">
           <span className="num">{tokenApi === 'off' ? '–' : tokens.length}</span>
-          <span className="lbl">已签发 token</span>
+          <span className="lbl">{t('kpi.tokens')}</span>
         </a>
         <a className="kpi" href="#tasks">
           <span className="num">{tasks.length}</span>
-          <span className="lbl">任务台账</span>
+          <span className="lbl">{t('kpi.tasks')}</span>
         </a>
         <a className="kpi" href="#groups">
           <span className="num">{groups.length}</span>
-          <span className="lbl">群组</span>
+          <span className="lbl">{t('kpi.groups')}</span>
         </a>
         <a className="kpi" href="#feed">
           <span className="num">{messages.length}</span>
-          <span className="lbl">消息尾迹</span>
+          <span className="lbl">{t('kpi.feed')}</span>
         </a>
       </nav>
 
@@ -619,8 +635,8 @@ export function App(): React.JSX.Element {
         <div className="col">
           <section className="panel" id="roster">
             <header>
-              <h2>花名册</h2>
-              <span className="hint">{online} 在线 / 共 {peers.length}</span>
+              <h2>{t('roster.title')}</h2>
+              <span className="hint">{t('roster.hint', { online, total: peers.length })}</span>
             </header>
             <DataTable<PeerRow>
               rows={peers}
@@ -628,34 +644,34 @@ export function App(): React.JSX.Element {
               rowId={(row) => row.id}
               rowHeight={44}
               max={520}
-              empty="连接 hub 后显示在线 peer"
+              empty={t('roster.empty')}
             />
           </section>
 
           <section className="panel" id="tokens">
             <header>
-              <h2>成员与令牌</h2>
+              <h2>{t('tokens.title')}</h2>
               <span className="hint">
                 {tokenApi === 'off'
-                  ? '本地模式不提供 token 管理'
-                  : '一人一 token = 一个 peer'}
+                  ? t('tokens.localMode')
+                  : t('tokens.rule')}
               </span>
               <div className="tools">
                 <Button size="sm" variant="ghost" disabled={tokenApi === 'off'} onClick={toggleReveal}>
-                  {reveal ? '打码' : '明文'}
+                  {reveal ? t('tokens.mask') : t('tokens.reveal')}
                 </Button>
               </div>
             </header>
             {tokenApi === 'off' ? (
               <div className="empty">
-                远程模式（<code>--auth-tokens</code>）下才能在此签发 token
+                {t('tokens.remoteOnly1')}<code>--auth-tokens</code>{t('tokens.remoteOnly2')}
               </div>
             ) : (
               <>
                 <div className="form-row">
                   <Input
                     className="form-field"
-                    placeholder="peer id（zhangsan 或 zhangsan.kimi）"
+                    placeholder={t('tokens.peerPlaceholder')}
                     value={formPeer}
                     onChange={setFormPeer}
                     spellCheck={false}
@@ -674,7 +690,7 @@ export function App(): React.JSX.Element {
                   </Select>
                   <Input
                     className="form-field"
-                    placeholder="归属人（可选）"
+                    placeholder={t('tokens.ownerPlaceholder')}
                     value={formOwner}
                     onChange={setFormOwner}
                     spellCheck={false}
@@ -683,7 +699,7 @@ export function App(): React.JSX.Element {
                     }}
                   />
                   <Button variant="primary" size="sm" disabled={issuing} onClick={() => void issueToken()}>
-                    {issuing ? '签发中…' : '签发'}
+                    {issuing ? t('tokens.issuing') : t('tokens.issue')}
                   </Button>
                 </div>
                 <DataTable<TokenRow>
@@ -694,8 +710,8 @@ export function App(): React.JSX.Element {
                   max={360}
                   empty={
                     tokenApi === 'err'
-                      ? 'token 列表读取失败 · 检查 token 是否为 manager 角色'
-                      : '还没有 token · 用上方表单签发第一枚'
+                      ? t('tokens.readFailed')
+                      : t('tokens.empty')
                   }
                 />
               </>
@@ -704,8 +720,8 @@ export function App(): React.JSX.Element {
 
           <section className="panel" id="tasks">
             <header>
-              <h2>任务台账</h2>
-              <span className="hint">pending → accepted → working → done · 终态锁定</span>
+              <h2>{t('kpi.tasks')}</h2>
+              <span className="hint">{t('tasks.hint')}</span>
             </header>
             <DataTable<TaskRow>
               rows={tasks}
@@ -713,7 +729,7 @@ export function App(): React.JSX.Element {
               rowId={(row) => row.id}
               rowHeight={52}
               max={560}
-              empty="暂无任务 · agent 用 bridge_task 派活后出现"
+              empty={t('tasks.empty')}
             />
           </section>
         </div>
@@ -721,56 +737,56 @@ export function App(): React.JSX.Element {
         <div className="col">
           <section className="panel" id="identity">
             <header>
-              <h2>身份与接入</h2>
-              <span className="hint">token 决定 peer</span>
+              <h2>{t('identity.title')}</h2>
+              <span className="hint">{t('identity.hint')}</span>
             </header>
             <div className="flow">
               <div className="node">
-                <b>人 / 机器</b>
+                <b>{t('identity.people')}</b>
                 <span>A · B · C</span>
               </div>
               <div className="arrow" aria-hidden>
                 →
               </div>
               <div className="node">
-                <b>专属 token</b>
+                <b>{t('identity.token')}</b>
                 <span>zhangsan / lisi</span>
               </div>
               <div className="arrow" aria-hidden>
                 →
               </div>
               <div className="node">
-                <b>独立 peer</b>
-                <span>信箱隔离</span>
+                <b>{t('identity.peer')}</b>
+                <span>{t('identity.mailbox')}</span>
               </div>
             </div>
             <div className="note">
-              规则：<code>token</code> 决定 peer，不是 clientInfo 名。A 发给 B 时 C 收不到；全员用{' '}
-              <code>to:&quot;all&quot;</code>，小圈子用群组。本地无 token 时连{' '}
-              <code>127.0.0.1</code>。
+              {t('identity.note1')}<code>token</code>{t('identity.note2')}
+              <code>to:&quot;all&quot;</code>{t('identity.note3')}
+              <code>127.0.0.1</code>{t('identity.note4')}
             </div>
             {invite === null ? null : (
               <>
                 <div className="snippet-bar">
-                  <span className="hint">把这段配置发给 {invite.peer}；token 只显示这一次</span>
+                  <span className="hint">{t('invite.hint', { peer: invite.peer })}</span>
                   <Button
                     size="sm"
                     variant="ghost"
                     onClick={() => {
                       void copyText(buildMcpConfig(invite, mcpUrl(endpoint))).then((ok) => {
                         showToast({
-                          title: ok ? `已复制 ${invite.peer} 的 MCP 配置` : '复制失败',
-                          description: ok ? '粘贴给成员即可' : '手动选中下方文本复制',
+                          title: ok ? t('copy.configCopied', { peer: invite.peer }) : t('copy.failed'),
+                          description: ok ? t('copy.pasteHint') : t('copy.manualHint'),
                           status: ok ? 'success' : 'error',
                           duration: 2800,
                         })
                       })
                     }}
                   >
-                    复制 MCP 配置
+                    {t('invite.copyConfig')}
                   </Button>
                   <Button size="sm" variant="ghost" onClick={() => setInvite(null)}>
-                    收起
+                    {t('invite.collapse')}
                   </Button>
                 </div>
                 <pre className="snippet" tabIndex={0}>
@@ -782,8 +798,8 @@ export function App(): React.JSX.Element {
 
           <section className="panel" id="groups">
             <header>
-              <h2>群组</h2>
-              <span className="hint">频道内互发</span>
+              <h2>{t('kpi.groups')}</h2>
+              <span className="hint">{t('groups.hint')}</span>
             </header>
             <DataTable<GroupRow>
               rows={groups}
@@ -791,14 +807,14 @@ export function App(): React.JSX.Element {
               rowId={(row) => row.id}
               rowHeight={44}
               max={320}
-              empty="暂无群组"
+              empty={t('groups.empty')}
             />
           </section>
 
           <section className="panel" id="feed">
             <header>
-              <h2>消息尾迹</h2>
-              <span className="hint">最近 {messages.length} 条</span>
+              <h2>{t('kpi.feed')}</h2>
+              <span className="hint">{t('feed.recent', { n: messages.length })}</span>
             </header>
             <ul className="feed">
               {messages.length === 0 ? (
@@ -827,8 +843,8 @@ export function App(): React.JSX.Element {
             </ul>
             <footer>
               {conn === 'ok'
-                ? `hub 已连接 · 5s 轮询${historyLimit === null ? '' : ` · 历史上限 ${historyLimit}`}`
-                : '等待连接…'}
+                ? t('feed.connected') + (historyLimit === null ? '' : t('feed.historyLimit', { n: historyLimit }))
+                : t('feed.waiting')}
             </footer>
           </section>
         </div>

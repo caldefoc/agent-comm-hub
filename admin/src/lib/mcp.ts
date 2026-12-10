@@ -1,6 +1,8 @@
 /** Minimal MCP streamable-http client for the admin console (hub /mcp) plus the
  * manager-only `/admin/api` token calls the page needs. */
 
+import { t } from './i18n'
+
 export interface BridgeMessage {
   id: string
   from: string
@@ -111,13 +113,13 @@ export class McpClient {
     })
     const sid = res.headers.get('mcp-session-id')
     if (sid) this.sid = sid
-    if (res.status === 401) throw new ApiError('unauthorized：请检查 manager token', 401)
+    if (res.status === 401) throw new ApiError(t('api.unauthorized'), 401)
     // The hub forgot the session (restart): forget it too, so the next refresh
     // re-initializes instead of retrying a dead id forever.
     if (res.status === 404) {
       this.ready = false
       this.sid = null
-      throw new ApiError('session expired：正在重新连接', 404)
+      throw new ApiError(t('api.sessionExpired'), 404)
     }
     const json = (await res.json().catch(() => null)) as Record<string, unknown> | null
     if (!json || json.error) {
