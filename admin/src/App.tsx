@@ -21,6 +21,10 @@ const ENDPOINT_KEY = 'hub-admin-endpoint'
 const TOKEN_KEY = 'hub-admin-token'
 
 type ConnState = 'off' | 'ok' | 'err'
+/** Mirrors the hub's TERMINAL_TASK_STATUSES (src/protocol.ts). */
+const TERMINAL_TASK = ['rejected', 'done', 'failed', 'timeout', 'canceled']
+/** The peer id the admin console itself registers as (clientInfo.name). */
+const ADMIN_PEER = 'hub-admin'
 /** `/admin/api` availability: the token table only exists in remote mode. */
 type TokenApiState = 'unknown' | 'ok' | 'off' | 'err'
 
@@ -180,6 +184,10 @@ export function App(): React.JSX.Element {
   const [formOwner, setFormOwner] = useState('')
   const [formRole, setFormRole] = useState('agent')
   const [locale, setLocaleState] = useState<Locale>(getLocale)
+  const [formTaskTo, setFormTaskTo] = useState('')
+  const [formTaskPrompt, setFormTaskPrompt] = useState('')
+  const [assigning, setAssigning] = useState(false)
+  const [pendingCancel, setPendingCancel] = useState<string | null>(null)
   const { toasts, showToast, updateToast, dismissToast } = useAnimatedToastStack({ defaultDuration: 4200 })
 
   const switchLocale = useCallback((): void => {
@@ -224,8 +232,11 @@ export function App(): React.JSX.Element {
     [endpoint, token],
   )
 
-  const refresh = useCallback(async (): Promise<RefreshResult> => {
-    setBusy(true)
+  const refresh = useCallback(async (opts?: { silent?: boolean }): Promise<RefreshResult> => {
+    // A silent poll must not toggle `busy`: that flipped the header button
+    // Reconnect↔Connecting every 5 s (the "periodic flashing").
+    const silent = opts?.silent === true
+    if (!silent) setBusy(true)
     const client = clientFor(endpoint, token)
     try {
       const [status, roster, history, ledger, channels] = await Promise.all([
@@ -249,13 +260,13 @@ export function App(): React.JSX.Element {
       setConn('err')
       return { ok: false, error: messageOf(error) }
     } finally {
-      setBusy(false)
+      if (!silent) setBusy(false)
     }
   }, [clientFor, endpoint, loadTokens, token])
 
   useEffect(() => {
-    void refresh()
-    const timer = window.setInterval(() => void refresh(), 5000)
+    void refresh({ silent: true })
+    const timer = window.setInterval(() => void refresh({ silent: true }), 5000)
     return () => window.clearInterval(timer)
   }, [refresh])
 
@@ -371,6 +382,69 @@ export function App(): React.JSX.Element {
       })
     },
     [showToast],
+  )
+
+  const delegateTask = useCallback(async (): Promise<void> => {
+    const to = formTaskTo.trim()
+    const prompt = formTaskPrompt.trim()
+    if (to === '') {
+      showToast({ title: t('tasks.missingTarget'), status: 'error' })
+      return
+    }
+    if (prompt === '') {
+      showToast({ title: t('tasks.missingPrompt'), status: 'error' })
+      return
+    }
+    setAssigning(true)
+    try {
+      await clientFor(endpoint, token).delegateTask(to, prompt)
+      showToast({ title: t('tasks.assigned', { to }), status: 'success' })
+      setFormTaskPrompt('')
+      await refresh()
+    } catch (error) {
+      showToast({ title: t('tasks.assignFailed'), description: messageOf(error), status: 'error' })
+    } finally {
+      setAssigning(false)
+    }
+  }, [clientFor, endpoint, formTaskPrompt, formTaskTo, refresh, showToast, token])
+
+  const checkTask = useCallback(
+    async (id: string): Promise<void> => {
+      try {
+        const ledger = await clientFor(endpoint, token).tasks(40)
+        setTasks(ledger.tasks ?? [])
+        const row = (ledger.tasks ?? []).find((task) => task.id === id)
+        if (row === undefined) {
+          showToast({ title: t('tasks.notFound', { id: id.slice(0, 8) }), status: 'info' })
+          return
+        }
+        showToast({
+          title: t('tasks.checkResult', { id: row.id.slice(0, 8), status: row.status, acks: (row.acks ?? []).length }),
+          status: 'success',
+        })
+      } catch (error) {
+        showToast({ title: t('tasks.check'), description: messageOf(error), status: 'error' })
+      }
+    },
+    [clientFor, endpoint, showToast, token],
+  )
+
+  const cancelTask = useCallback(
+    async (id: string): Promise<void> => {
+      setPendingCancel(null)
+      try {
+        await clientFor(endpoint, token).cancelTask(id, 'canceled from the admin console')
+        showToast({ title: t('tasks.canceled', { id: id.slice(0, 8) }), status: 'success' })
+        await refresh()
+      } catch (error) {
+        showToast({
+          title: t('tasks.cancelFailed'),
+          description: `${messageOf(error)} · ${t('tasks.onlyAdminCancel')}`,
+          status: 'error',
+        })
+      }
+    },
+    [clientFor, endpoint, refresh, showToast, token],
   )
 
   const peerColumns = useMemo<Array<TableColumn<PeerRow>>>(
@@ -542,8 +616,36 @@ export function App(): React.JSX.Element {
           )
         },
       },
+      {
+        key: 'actions',
+        header: t('tasks.colActions'),
+        width: '170px',
+        align: 'right',
+        cell: (row) =>
+          pendingCancel === row.id ? (
+            <div className="cell-actions">
+              <Button size="sm" variant="ghost" onClick={() => setPendingCancel(null)}>
+                {t('btn.cancel')}
+              </Button>
+              <Button size="sm" variant="secondary" onClick={() => void cancelTask(row.id)}>
+                {t('tasks.confirmCancel')}
+              </Button>
+            </div>
+          ) : (
+            <div className="cell-actions">
+              <Button size="sm" variant="ghost" onClick={() => void checkTask(row.id)}>
+                {t('tasks.check')}
+              </Button>
+              {row.from === ADMIN_PEER && !TERMINAL_TASK.includes(row.status) ? (
+                <Button size="sm" variant="ghost" onClick={() => setPendingCancel(row.id)}>
+                  {t('tasks.cancel')}
+                </Button>
+              ) : null}
+            </div>
+          ),
+      },
     ],
-    [locale],
+    [cancelTask, checkTask, locale, pendingCancel],
   )
 
   const groupColumns = useMemo<Array<TableColumn<GroupRow>>>(
@@ -564,7 +666,16 @@ export function App(): React.JSX.Element {
       <header className="topbar">
         <div className="brand">
           <span className="mark" aria-hidden>
-            ACH
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
+              <circle cx="12" cy="12" r="3.1" fill="currentColor" stroke="none" />
+              <circle cx="12" cy="3.6" r="1.5" />
+              <circle cx="19.3" cy="7.8" r="1.5" />
+              <circle cx="19.3" cy="16.2" r="1.5" />
+              <circle cx="12" cy="20.4" r="1.5" />
+              <circle cx="4.7" cy="16.2" r="1.5" />
+              <circle cx="4.7" cy="7.8" r="1.5" />
+              <path d="M12 8.9V5.1M14.6 10.6l3.3-1.9M14.6 13.4l3.3 1.9M12 15.1v3.8M9.4 13.4l-3.3 1.9M9.4 10.6 6.1 8.7" />
+            </svg>
           </span>
           <span>
             <div className="name">{t('app.title')}</div>
@@ -601,7 +712,7 @@ export function App(): React.JSX.Element {
           />
         </div>
         <Button variant="primary" disabled={busy} onClick={() => void connect()}>
-          {busy ? t('conn.connecting') : t('conn.reconnect')}
+          {busy ? t('conn.connecting') : conn === 'ok' ? t('conn.connectedBtn') : t('conn.reconnect')}
         </Button>
         <Button size="sm" variant="ghost" title={t('locale.switch')} onClick={switchLocale}>
           {locale === 'en' ? '中文' : 'EN'}
@@ -723,6 +834,34 @@ export function App(): React.JSX.Element {
               <h2>{t('kpi.tasks')}</h2>
               <span className="hint">{t('tasks.hint')}</span>
             </header>
+            <div className="form-row">
+              <Select value={formTaskTo} onValueChange={setFormTaskTo} className="form-role">
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">all</SelectItem>
+                  {peers.map((p) => (
+                    <SelectItem value={p.id} key={p.id}>
+                      {p.id}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <Input
+                className="form-field"
+                placeholder={t('tasks.promptPlaceholder')}
+                value={formTaskPrompt}
+                onChange={setFormTaskPrompt}
+                spellCheck={false}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') void delegateTask()
+                }}
+              />
+              <Button variant="primary" size="sm" disabled={assigning} onClick={() => void delegateTask()}>
+                {assigning ? t('tasks.assigning') : t('tasks.assign')}
+              </Button>
+            </div>
             <DataTable<TaskRow>
               rows={tasks}
               columns={taskColumns}
@@ -750,7 +889,7 @@ export function App(): React.JSX.Element {
               </div>
               <div className="node">
                 <b>{t('identity.token')}</b>
-                <span>zhangsan / lisi</span>
+                <span>{t('identity.tokenSample')}</span>
               </div>
               <div className="arrow" aria-hidden>
                 →
