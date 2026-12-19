@@ -879,6 +879,14 @@ try {
     check('self id-rename carries the alias', selfRenamed.ok === true && selfRenamed.alias === 'Carol C', JSON.stringify(selfRenamed))
     const carolDrained = await carol.call('bridge_poll')
     check('self id-rename keeps the queued mailbox', carolDrained.messages.length === 1 && carolDrained.messages[0].content === 'queued for carol', JSON.stringify(carolDrained))
+    // An argument-less call is the whoami probe the admin console relies on:
+    // it must answer with the bound id, never touch it (the schema once listed
+    // peerId as required, which killed this documented no-op path at validation).
+    const whoAmI = await carol.call('bridge_register', {})
+    check('empty bridge_register answers with the bound identity', whoAmI.ok === true && whoAmI.peerId === 'carol2' && whoAmI.alias === 'Carol C', JSON.stringify(whoAmI).slice(0, 140))
+    await peer.call('bridge_chat', { to: 'carol2', message: 'after whoami' })
+    const c2mail = await carol.call('bridge_poll')
+    check('whoami no-op keeps the peer id and routing intact', c2mail.messages.some(m => m.content === 'after whoami'), JSON.stringify(c2mail).slice(0, 160))
   } finally {
     hubKey.close()
   }

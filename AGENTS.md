@@ -44,7 +44,7 @@ layers:
 | Layer | Mechanism |
 |---|---|
 | Transport | MCP streamable-http hand-rolled over `node:http`; JSON-RPC + SSE; `Mcp-Session-Id` per connection; `charset=utf-8` on every response; **`Origin` gate** (no Origin / loopback / `--allow-origins` / same-host **with a bearer token**; anything else 403) and CORS that echoes an allowed origin instead of `*`; 1 MB request-body cap |
-| Identity | Auto-registration at `initialize`; `clientInfo.name` → peer id (sanitized, `agent` fallback); `bridge_register` renames; `bridge_unregister` detaches and suppresses re-auto-registration |
+| Identity | Auto-registration at `initialize`; `clientInfo.name` → peer id (sanitized, `agent` fallback); `bridge_register` renames — or, with no `peerId` (which the schema must keep OPTIONAL, the documented whoami no-op the admin console depends on), answers with the identity the session is bound to; `bridge_unregister` detaches and suppresses re-auto-registration |
 | Routing | Per-peer FIFO mailbox + long-poll waiters; `bridge_wait` (default 30 s, server ceiling 60 s); sender-filtered waits (`from: "hub"` always passes — a hub notice bypasses `from`, `ref`, `statuses` and `terminalOnly`; a `threadId` wait does still narrow it, like any other message); `ref`-filtered waits that match an `ack` **or** the `chat` an assignee hands its result back in (a `chat` whose `ref` is a known task is only accepted from that task's sender or one of its assignees — task ids leak through `bridge_events`, so the ledger is what keeps a third party from answering the wait), optionally narrowed by `statuses` / `terminalOnly` (both filter the ack half only: a chat has no status, so it never satisfies them; the two narrow each other, and an always-empty combination is refused at the tool boundary rather than silently waiting out the timeout); a `bridge_wait` timeout carries the ledger snapshot of its `ref` only when the caller is that task's sender or one of its assignees; `to: "all"` broadcast; ack routed back to the original sender of `ref` |
 | Protocol | Message `{id, seq, from, to, kind, content, ref?, channel?, threadId?, hop?, priority?, expiresAt?, ts}`; `priority` (0\|1\|2, absent = 0) orders the recipient's mailbox and decides what overflow drops (the LEAST important message, oldest first within a priority — unchanged from "oldest dropped" when nobody sets one); `kind` = `chat` \| `task` \| `notice` \| `ack`; the SSE push contract (`SSE_METHOD` / `SSE_EVENT_PEERS_CHANGED` / `SSE_EVENT_MESSAGE` / `SSE_EVENT_TASK_CHANGED`) lives in `src/protocol.ts`, and the desktop's Rust side mirrors the two it consumes (`peers_changed` / `message`) while `task_changed` reaches it as an unknown event its catch-all dispatcher ignores; task/ack/notice payloads are JSON-encoded strings decoded by `decodeContent`; every message carries a monotonic `seq` (never restarts — see `bridge_history { since }`) and may carry an absolute `expiresAt` (dropped and counted as `droppedExpired` instead of delivered late); `bridge_task` records a task ledger (status + ack timeline) with per-assignee delivery times; `ref` chains carry a `hop` depth that persists with the message (a restart cannot reset a chain) and is **counted, not enforced** — two ceilings, `MAX_HOP` (5) for a task re-delegation and `MAX_REPLY_CHAIN` (50) for a plain reply, past which `hop` simply stops counting; the message and its `ref` are always delivered |
 | Delivery | Per-peer mailbox with `maxQueue`; overflow is **counted** (`droppedOverflow`) rather than silent, and a waiting peer gets a `notice` from the reserved id `hub`. An optional per-peer token bucket (`ratePerMin`, 0 = off) limits how fast a mailbox ACCUMULATES — it guards the recipient against a broadcast storm and counts excess as `droppedRate` (no notice is queued for a rate drop, or the notices would fill the mailbox just as fast). Manual-ack leases (`ack: "manual"` + `bridge_commit`/`bridge_nack`, `leaseTtlMs`, `maxAttempts`) give at-least-once handling: an uncommitted lease is exported with the mailbox (inside the peer's queue array — no extra top-level key, so an older hub reads it as ordinary queued mail and redelivers it once) and comes back after a restart. **EVERY lease is exported, expired or not**: the snapshot records what the hub handed out, and expiry is decided by the consumer (`poll`/`wait`/`reapLeases`), because filtering on `expiresAt` here left an un-reaped expired lease in neither the queue nor the snapshot. **`attempts` does NOT survive a restart** (the counter is memory-only), so `maxAttempts` bounds a message per PROCESS, not per lifetime, and a message that was requeued competes for a mailbox slot like arriving mail — whatever does not fit is dead-lettered rather than dropped; dead letters are one bounded list per peer (`MAX_DEAD_LETTERS` 200, oldest evicted **and counted**); `attempts`/`inFlight`/`deadLettered`/`droppedOverflow`/`droppedExpired`/`droppedRate` are visible in the roster |
@@ -189,8 +189,8 @@ pnpm install          # install dev deps (typescript, esbuild, @types/node only)
 pnpm typecheck        # tsc --noEmit (strict, ES2023, no emit)
 pnpm test             # build + build:test (esbuild), then node test/smoke.mjs
                       #   + test/setup.mjs + test/ops.mjs + test/herdr.mjs
-                      #   + test/discover.mjs + test/e2e.mjs → 486 checks
-                      #   (326+46+11+35+33+35)
+                      #   + test/discover.mjs + test/e2e.mjs → 488 checks
+                      #   (328+46+11+35+33+35)
 npm run build:admin   # admin/ (npm, not pnpm) → the single-file assets/admin.html
 pnpm run build        # esbuild → lib/{cli,index,setup}.js (zero-dependency bundle)
 pnpm pack             # build + npm pack (publishing artifact)
@@ -207,12 +207,12 @@ pnpm pack             # build + npm pack (publishing artifact)
   an **ubuntu / windows / macos matrix**, `pnpm install --frozen-lockfile` →
   `typecheck` → `test` → `pack` → upload the tarball as an artifact.
 - After any edit, run at least `pnpm typecheck` and the affected suite; before
-  merging, the full `pnpm test` must stay green (verified: 326/326 + 46/46 +
+  merging, the full `pnpm test` must stay green (verified: 328/328 + 46/46 +
   11/11 + 35/35 + 33/33 + 35/35 on Node 24 / Windows).
 
 ## Testing
 
-- `test/smoke.mjs` (326 checks): three simulated agents over real MCP sessions
+- `test/smoke.mjs` (328 checks): three simulated agents over real MCP sessions
   against a live `startHub()` — registration, duplicate rejection, rename,
   chat routing, sender-filtered waits, task+ack routing back to the original
   sender, task delivery bookkeeping (`deliveredMs` for both the waiter handoff
@@ -226,7 +226,8 @@ pnpm pack             # build + npm pack (publishing artifact)
   (peers_changed on join/alias edit, recipient-scoped mail hint), true
   rename (manager re-key: queued mail / ack / history continuity, old id
   unroutable, taken/reserved rejection; lossless self id-rename via
-  bridge_register), history access gate (non-manager denied other-peer and
+  bridge_register), empty-`bridge_register {}` whoami (answers with the bound
+  identity, re-keys nothing), history access gate (non-manager denied other-peer and
   peer="all" reads), group-task assignee reads of `bridge_task_status`
   (non-assignee still manager-gated), the task state machine (`working` +
   progress, terminal lock with `applied: false`, `timeoutMs` → `timeout`,

@@ -20,6 +20,12 @@
   by name, refuses unknown names AT DELEGATION, and the delivered wake carries a
   `Read docs (bridge_doc_get): …` line — the ledger keeps the original prompt.
   Documents persist with the task ledger, so they survive a restart.
+- **`bridge_register` with no arguments is now callable as a whoami.** The
+  handler has always documented "missing peerId = keep the identity I already
+  have" (and the desktop suite calls it that way), but the schema still listed
+  `peerId` as required, so the entry validator rejected the call before the
+  handler ever saw it. The no-op now answers with the session's bound identity —
+  the admin console's "who am I on this token" probe depends on it.
 - **Admin console: task authority, shared documents, ledger aging.** Task rows
   gained Edit / Delete / Cancel buttons, shown to the task's sender or a manager,
   with the delegate and edit forms attaching shared docs as chips (max 8). A

@@ -32,7 +32,7 @@ tasks, and acknowledge each other in real time.
 | Layer | Mechanism | Key points |
 |---|---|---|
 | **Transport** | MCP streamable-http, hand-rolled over `node:http` | Zero runtime dependencies; `charset=utf-8` responses; JSON-RPC + SSE long connection; `Mcp-Session-Id` per connection |
-| **Identity** | Auto-registration at the MCP handshake (`initialize`); `clientInfo.name` becomes the peer id | Connect = join. **Same-name connections share one peer id (N:1)** — an agent that opens a new session per chat keeps a stable identity and its sessions share the mailbox. `bridge_register` renames; `bridge_unregister` detaches and suppresses re-auto-registration (a manager may target another peer: kick). Each peer keeps a **profile** (client name/version, mutable display alias) that survives unregister/GC; the alias is cosmetic — routing always uses the immutable peer id. Roster edits are gated by `managerPeers` (default `['agent-hub-cli', 'hub-admin']` — the desktop GUI and the web console). A manager may also **true-rename** a registered peer (`bridge_rename { peer, peerId }`): mailbox, waiters, bindings, and history attribution re-key atomically. Reading other peers' history is manager-gated too. Profiles persist to `--state-file` (default `~/.agent-comm-hub/roster.json`) |
+| **Identity** | Auto-registration at the MCP handshake (`initialize`); `clientInfo.name` becomes the peer id | Connect = join. **Same-name connections share one peer id (N:1)** — an agent that opens a new session per chat keeps a stable identity and its sessions share the mailbox. `bridge_register` renames (with no arguments it is a whoami no-op returning the bound id — the admin console's identity probe); `bridge_unregister` detaches and suppresses re-auto-registration (a manager may target another peer: kick). Each peer keeps a **profile** (client name/version, mutable display alias) that survives unregister/GC; the alias is cosmetic — routing always uses the immutable peer id. Roster edits are gated by `managerPeers` (default `['agent-hub-cli', 'hub-admin']` — the desktop GUI and the web console). A manager may also **true-rename** a registered peer (`bridge_rename { peer, peerId }`): mailbox, waiters, bindings, and history attribution re-key atomically. Reading other peers' history is manager-gated too. Profiles persist to `--state-file` (default `~/.agent-comm-hub/roster.json`) |
 | **Routing** | Per-peer FIFO mailbox + long-poll waiters | `bridge_wait` long-polls (default 30 s, server ceiling 60 s); looping it = real-time listening; offline peers' messages queue (max 200, oldest dropped); `to: "all"` broadcasts |
 | **Protocol** | Message `{id, from, to, kind, content, ref?, channel?, threadId?, hop?, priority?, ts}` | `kind`: `chat` / `task` / `notice` / `ack`. `from` is **injected by the hub** from the session binding — clients cannot spoof it. `ack` is auto-routed back to the original sender of `ref`. `ref` chains carry a `hop` depth (persisted, so a restart cannot reset it) capped at 5. `priority` (0\|1\|2, absent = 0) orders a mailbox and decides what overflow drops. Task ledger: `pending → accepted/working → done/failed/timeout` (or `rejected`); terminal statuses lock; `timeoutMs` is a soft SLA with no ceiling — a deadline beyond `setTimeout`'s 2^31−1 ms limit is re-armed in segments. |
 | **Lifecycle** | Connected = recent activity within `connectedWindowMs` (30 s) **or** a live SSE channel; idle GC unregisters peers beyond `peerIdleTimeoutMs` (10 min) | An open session stays "online" without heartbeat calls; stale bindings are evicted and their names freed |
@@ -111,8 +111,8 @@ src/
 agents/             # per-agent config templates + registry.json + SKILL.md
                     #   (install-all.ps1 is a deprecated shim over `setup`)
 admin/              # web console workspace (Vite + React + Tailwind + beui)
-test/               # the six committed suites: smoke (326) + setup (46) + ops (11)
-                    #   + herdr (35) + discover (33) + e2e (35) = 486 checks
+test/               # the six committed suites: smoke (328) + setup (46) + ops (11)
+                    #   + herdr (35) + discover (33) + e2e (35) = 488 checks
 ```
 
 ## 6. Installing & syncing to agents
@@ -157,7 +157,7 @@ They coexist: ports 18763 vs 18764.
 ## 9. Facts
 
 - Version 0.12.0, Node ≥ 22, MIT, npm name `agent-comm-hub` reserved.
-- Test suite 326/326 smoke + 46/46 setup + 11/11 ops + 35/35 herdr + 33/33 discovery + 35/35 e2e (486): registration/rename/unregister, routing, broadcast, ack routing,
+- Test suite 328/328 smoke + 46/46 setup + 11/11 ops + 35/35 herdr + 33/33 discovery + 35/35 e2e (488): registration/rename/unregister (incl. the empty-`bridge_register` whoami no-op), routing, broadcast, ack routing,
   task ledger (delivery timestamps, terminal lock, timeouts incl. multi-day SLAs),
   a reply chain that survives a restart, filtered waits (`statuses` / `terminalOnly`),
   ack authorisation (assignee only), drop reconciliation that leaves a task open,

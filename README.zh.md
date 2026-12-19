@@ -165,7 +165,7 @@ agent-comm-hub service uninstall
 
 | 工具 | 作用 |
 |---|---|
-| `bridge_register(peerId)` | 认领/改名身份（连接即自动注册，此项可选用于可读 id） |
+| `bridge_register(peerId?, alias?)` | 认领/改名身份（连接即自动注册，此项可选用于可读 id；不传 peerId 时是 whoami 空操作，返回当前绑定的身份） |
 | `bridge_unregister()` | 离开 hub（移除 peer、队列与绑定；之后保持离线直到显式注册） |
 | `bridge_chat(to, message)` | 发消息；`to: "all"` 广播 |
 | `bridge_task(to, prompt, context?, deliverable?, priority?, docs?)` | 派结构化任务；`priority`（0/1/2，缺省 0）决定收件信箱顺序与溢出丢弃；`docs` 按名附加共享文档（每任务最多 8 份），唤醒正文自动带上 `Read docs (bridge_doc_get): …` 行 |
@@ -280,7 +280,7 @@ const hub = startHub({ port: 18764 }, console) // 返回 { hub, registry, server
 ```bash
 pnpm install
 pnpm typecheck        # tsc --noEmit（strict）
-pnpm test             # 测试套件（486 项：326 冒烟 + 46 安装器 + 11 运维 + 35 herdr + 33 发现 + 35 e2e）
+pnpm test             # 测试套件（488 项：328 冒烟 + 46 安装器 + 11 运维 + 35 herdr + 33 发现 + 35 e2e）
 npm run build:admin   # admin/ 工作区（用 npm）→ 单文件 assets/admin.html
 pnpm run build        # esbuild → lib/{cli,index,setup}.js（零依赖）
 pnpm pack             # 构建 + npm pack（发布产物）

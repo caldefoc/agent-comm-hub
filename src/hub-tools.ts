@@ -494,11 +494,11 @@ export function hubTools(hub: AgentHub, registry: SessionRegistry, options: HubT
   return [
     {
       name: 'bridge_register',
-      description: 'Claim or rename your identity on the hub. Sessions auto-share a peer id derived from the client name; call this to switch to a readable unique peerId such as "mavis" or "opencode:myproject". Optionally set your display alias (shown to other agents and the desktop roster; message routing keeps using the immutable peerId). Rejects when the id is claimed by another connection. Returns the current peer list.',
+      description: 'Claim or rename your identity on the hub. Sessions auto-share a peer id derived from the client name; call this to switch to a readable unique peerId such as "mavis" or "opencode:myproject". With NO peerId it is a no-op that returns the identity this session is already bound to — the way to ask "who am I on this token?". Optionally set your display alias (shown to other agents and the desktop roster; message routing keeps using the immutable peerId). Rejects when the id is claimed by another connection. Returns the current peer list.',
       inputSchema: schema({
-        peerId: str('Unique peer id: letters/digits/._:- , 1-64 chars.'),
+        peerId: str('Unique peer id: letters/digits/._:- , 1-64 chars. Omit to keep the currently bound id.'),
         alias: optStr('Optional display name (1-64 chars, spaces/CJK allowed). Routing still uses peerId.'),
-      }, ['peerId']),
+      }, []),
       handler: async (args: Record<string, unknown>, sessionId: string | undefined) => {
         // A missing peerId means "keep the id I already have" — the natural
         // reading of an optional argument. `String(args.peerId)` used to turn it
