@@ -28,7 +28,7 @@ Key facts:
   other. Same-name connections share one peer id (N:1) and one mailbox.
 - **Offline-tolerant**: messages queue per peer (max 200, oldest dropped) and
   are delivered on the next `bridge_wait`/`bridge_poll`.
-- Version `0.11.0`, Node ≥ 22, MIT license, npm name `agent-comm-hub`, package
+- Version `0.12.0`, Node ≥ 22, MIT license, npm name `agent-comm-hub`, package
   manager is **pnpm** (single-package repo; `pnpm-workspace.yaml` only carries
   the pnpm 10 `allowBuilds` approval for esbuild). The one exception is the
   `admin/` web-console workspace, which uses **npm** (its own
@@ -57,10 +57,11 @@ src/
 ├── protocol.ts     # message kinds, BridgeMessage, task/ack payloads, peer id pattern
 ├── hub.ts          # AgentHub: registry, mailboxes, waiters, history ring, task ledger, idle GC (transport-agnostic)
 ├── mcp-server.ts   # SessionRegistry (sessions + peer bindings) + McpStreamableHttpServer
-├── hub-tools.ts    # the 39 bridge tools, auto-registration, peerId/alias sanitizing, profiles, result presentation
+├── hub-tools.ts    # the 45 bridge tools, auto-registration, peerId/alias sanitizing, profiles, result presentation
 ├── auth.ts         # remote-mode bearer-token table (load/validate/lookup)
 ├── persist.ts      # SQLite state store (node:sqlite): history ring, offline
-│                   #   mailboxes, profiles, groups, task ledger (remote mode)
+│                   #   mailboxes, profiles, groups, task ledger, shared docs
+│                   #   (remote mode)
 ├── index.ts        # startHub() programmatic API, DEFAULT_CONFIG, exports
 ├── cli.ts          # agent-comm-hub CLI (hub start / setup / discover / status / service / update)
 ├── setup.ts        # `setup`: registry-driven incremental sync of MCP entry +
@@ -106,12 +107,14 @@ scripts/            # release-notes.mjs (drafts GitHub release notes from CHANGE
   instead (marking a fresh task `timeout` on the spot). `deadlineAt` stays the
   authoritative deadline, so a multi-day `timeoutMs` is honored exactly; the
   `bridge_task` tool description states the same contract (no upper bound).
-- The 39 tools (symmetric on every side): the 22 message + observability tools
+- The 45 tools (symmetric on every side): the 28 message + observability tools
   (`bridge_register`, `bridge_unregister`, `bridge_rename`, `bridge_chat`,
   `bridge_notice`, `bridge_task`, `bridge_ack`, `bridge_wait`, `bridge_poll`,
   `bridge_commit`, `bridge_nack`, `bridge_status`, `bridge_peers`,
   `bridge_history`, `bridge_tasks`, `bridge_task_status`, `bridge_task_cancel`,
-  `bridge_task_input`, `bridge_announce`, `bridge_discover`,
+  `bridge_task_edit`, `bridge_task_delete`, `bridge_task_input`,
+  `bridge_docs`, `bridge_doc_get`, `bridge_doc_put`, `bridge_doc_delete`,
+  `bridge_announce`, `bridge_discover`,
   `bridge_metrics`, `bridge_events`),
   6 group tools (`bridge_group_create`, `bridge_group_send`,
   `bridge_group_list`, `bridge_group_delete`, `bridge_group_add_member`,
@@ -144,6 +147,22 @@ scripts/            # release-notes.mjs (drafts GitHub release notes from CHANGE
   transition is caused by an ack (relayed) or a hub timer (readable through
   `bridge_tasks`/`bridge_events`). It fires only on a REAL status change, so the
   stream is not an echo of every `working` beat.
+- Task mutation and shared documents: `bridge_task_cancel`/`bridge_task_edit`
+  are open to the task's sender, and to **managers** for any task (a manager
+  cancel runs the sender path — every live assignee is stopped and notified).
+  Edit touches prompt/context/deliverable/priority on NON-terminal tasks only:
+  a wake still sitting in a mailbox is rewritten in place (and re-sorted by the
+  new priority), while an assignee that already received the wake gets a
+  `from: "hub"` notice — hub notices bypass every wait filter, so no waiter can
+  miss the change. Edits invent no ack-timeline entries and never emit
+  `task_changed` (the status did not move). `bridge_task_delete` removes
+  terminal rows only (the whole ledger record; message history stays as the
+  conversation record). The shared-document store: `bridge_doc_put` /
+  `bridge_doc_delete` are manager-only, `bridge_docs` / `bridge_doc_get` are
+  open to every peer; caps are 100 docs hub-wide, 256 KB per text (plain text
+  only), and 8 doc names per task. `bridge_task { docs }` refuses unknown
+  names AT DELEGATION and appends a `Read docs (bridge_doc_get): …` line to
+  the delivered wake prompt — the ledger keeps the original prompt.
 - **Peer ids and group ids share one `to` namespace, mutually exclusive.** A
   group is resolved before a peer, so a group wearing a peer's id would turn
   every unicast to that peer into a fan-out (and every task into a group task).
@@ -170,8 +189,8 @@ pnpm install          # install dev deps (typescript, esbuild, @types/node only)
 pnpm typecheck        # tsc --noEmit (strict, ES2023, no emit)
 pnpm test             # build + build:test (esbuild), then node test/smoke.mjs
                       #   + test/setup.mjs + test/ops.mjs + test/herdr.mjs
-                      #   + test/discover.mjs + test/e2e.mjs → 446 checks
-                      #   (286+46+11+35+33+35)
+                      #   + test/discover.mjs + test/e2e.mjs → 486 checks
+                      #   (326+46+11+35+33+35)
 npm run build:admin   # admin/ (npm, not pnpm) → the single-file assets/admin.html
 pnpm run build        # esbuild → lib/{cli,index,setup}.js (zero-dependency bundle)
 pnpm pack             # build + npm pack (publishing artifact)
@@ -188,12 +207,12 @@ pnpm pack             # build + npm pack (publishing artifact)
   an **ubuntu / windows / macos matrix**, `pnpm install --frozen-lockfile` →
   `typecheck` → `test` → `pack` → upload the tarball as an artifact.
 - After any edit, run at least `pnpm typecheck` and the affected suite; before
-  merging, the full `pnpm test` must stay green (verified: 286/286 + 46/46 +
+  merging, the full `pnpm test` must stay green (verified: 326/326 + 46/46 +
   11/11 + 35/35 + 33/33 + 35/35 on Node 24 / Windows).
 
 ## Testing
 
-- `test/smoke.mjs` (286 checks): three simulated agents over real MCP sessions
+- `test/smoke.mjs` (326 checks): three simulated agents over real MCP sessions
   against a live `startHub()` — registration, duplicate rejection, rename,
   chat routing, sender-filtered waits, task+ack routing back to the original
   sender, task delivery bookkeeping (`deliveredMs` for both the waiter handoff
@@ -235,7 +254,12 @@ pnpm pack             # build + npm pack (publishing artifact)
   status filter, an unknown status is rejected) with the skipped intermediate
   ack still in the
   mailbox, the `task_changed` push reaching the sender and the assignee but not
-  a third party, and the timeout snapshot carrying the task's ledger status.
+  a third party, the timeout snapshot carrying the task's ledger status, task
+  mutation (sender/manager edit + terminal-only delete, manager cancel of
+  anyone's task, in-place rewrite of a queued wake vs a `from: "hub"` notice
+  for a delivered one, and no `task_changed` on an edit) and the shared-document
+  store (manager-write / all-read gates, size and count caps, docs attached to
+  a wake, unknown names refused at delegation, docs surviving a SQLite restart).
 - `test/setup.mjs` (46 checks): `runSetup` against a fake home dir — only the
   `agent-hub` key is touched, unrelated config preserved, backups created,
   idempotency (a re-run must report it changed NO file — backup-name counting

@@ -119,7 +119,33 @@ export interface TaskContent {
   /** Optional delivery priority (mirrors BridgeMessage.priority). It is carried by
    *  the task MESSAGE, not by the ledger: priority is a mailbox concern. */
   priority?: 0 | 1 | 2
+  /** Optional shared-document names (see `bridge_docs`) the assignee is expected
+   *  to read with `bridge_doc_get`. Existence is checked AT DELEGATION; the wake
+   *  text carries the names plus a read instruction. */
+  docs?: string[]
 }
+
+/** A name in the shared-document store: readable titles, no path characters.
+ *  Deliberately NOT the peer-id pattern — spaces are allowed so a manager can
+ *  name a document like "release notes v2.md". */
+export const DOC_NAME_PATTERN = /^[A-Za-z0-9._ -]{1,64}$/
+
+/** One shared document. `text` is the whole payload: the store is for
+ *  txt/md material, never binaries (the size cap + control-char gate keep it
+ *  that way, and every reader gets the same string). */
+export interface DocRecord {
+  name: string
+  text: string
+  /** Byte length of `text`, recorded at write time so listings never re-encode. */
+  size: number
+  /** The manager peer that last wrote it (identity is server-derived). */
+  from: string
+  createdAt: number
+  updatedAt: number
+}
+
+/** Listing view of a document: everything except the body. */
+export type DocSummary = Omit<DocRecord, 'text'>
 
 /** A2A's `TaskState` vocabulary. */
 export type A2ATaskState = 'submitted' | 'working' | 'input-required' | 'completed' | 'canceled' | 'failed' | 'rejected' | 'unknown'
@@ -388,6 +414,13 @@ export interface TaskRecord {
    *  just as fast as the drops did. */
   dropNotified?: number
   threadId?: string
+  /** Mirrors the task message's `docs` argument (shared documents the assignee
+   *  should read). Absent = no documents attached. */
+  docs?: string[]
+  /** Mirrors the task message's delivery priority. The mailbox is the authority
+   *  while the wake is queued; the mirror exists so `bridge_task_edit` can change
+   *  it on a task whose live copies are already in assignee queues. */
+  priority?: 0 | 1 | 2
   createdAt: number
   updatedAt: number
 }

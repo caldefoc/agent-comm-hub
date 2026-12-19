@@ -1960,11 +1960,173 @@ try {
     hubGate.close()
   }
 
+  console.log('== task edit/delete, manager cancel-any, shared docs (Wave-4) ==')
+  {
+    const hubW4 = startHub({ port: 19017, waitTimeoutMs: 2000, maxQueue: 10, historyLimit: 50, connectedWindowMs: 60_000, managerPeers: ['boss'] }, { info: () => {}, warn: () => {} })
+    const w4Base = 'http://127.0.0.1:19017/mcp'
+    try {
+      const boss = makeClient('boss', w4Base)
+      const ann = makeClient('ann', w4Base)
+      const bot1 = makeClient('bot1', w4Base)
+      const bot2 = makeClient('bot2', w4Base)
+      const zed = makeClient('zed', w4Base)
+      await Promise.all([boss, ann, bot1, bot2, zed].map(c => c.init()))
+      await Promise.all([boss.register('boss'), ann.register('ann'), bot1.register('bot1'), bot2.register('bot2'), zed.register('zed')])
+
+      const emptyDocs = await boss.call('bridge_docs')
+      check('the shared-doc store starts empty', Array.isArray(emptyDocs.docs) && emptyDocs.docs.length === 0, JSON.stringify(emptyDocs))
+      const putSpec = await boss.call('bridge_doc_put', { name: 'spec.md', text: 'Ship the hub.' })
+      check(
+        'manager stores a doc (server-derived size + author)',
+        putSpec.ok === true && putSpec.doc.name === 'spec.md' && putSpec.doc.size === Buffer.byteLength('Ship the hub.', 'utf8') && putSpec.doc.from === 'boss' && typeof putSpec.doc.createdAt === 'number',
+        JSON.stringify(putSpec),
+      )
+      const putSpaced = await boss.call('bridge_doc_put', { name: 'team notes.md', text: 'spaces are legal in titles' })
+      check('doc names may carry spaces', putSpaced.ok === true, JSON.stringify(putSpaced))
+      const putDenied = await ann.callRaw('bridge_doc_put', { name: 'x.md', text: 'nope' })
+      check('non-manager doc write refused', putDenied.error !== undefined && /manager/.test(putDenied.error), JSON.stringify(putDenied))
+      const putPath = await boss.callRaw('bridge_doc_put', { name: 'a/b.md', text: 'x' })
+      check('doc name with a path separator refused', putPath.error !== undefined && /invalid doc name/.test(putPath.error), JSON.stringify(putPath))
+      const putEmpty = await boss.callRaw('bridge_doc_put', { name: 'e.md', text: '' })
+      check('empty doc text refused', putEmpty.error !== undefined && /must not be empty/.test(putEmpty.error), JSON.stringify(putEmpty))
+      const putCtl = await boss.callRaw('bridge_doc_put', { name: 'bin.md', text: 'a\u0000b' })
+      check('doc with control characters refused (plain-text gate)', putCtl.error !== undefined && /control characters/.test(putCtl.error), JSON.stringify(putCtl))
+      const putBig = await boss.callRaw('bridge_doc_put', { name: 'big.md', text: 'x'.repeat(256 * 1024 + 1) })
+      check('doc over 256 KB refused', putBig.error !== undefined && /limit is 262144/.test(putBig.error), String(putBig.error).slice(0, 120))
+      const readList = await ann.call('bridge_docs')
+      check('every peer may list docs (bodies stay out of the list)', readList.docs.some(d => d.name === 'spec.md') && readList.docs.every(d => d.text === undefined), JSON.stringify(readList.docs))
+      const getDoc = await bot1.call('bridge_doc_get', { name: 'spec.md' })
+      check('every peer may read a doc in full', getDoc.doc?.text === 'Ship the hub.', JSON.stringify(getDoc).slice(0, 200))
+      const getGhost = await ann.callRaw('bridge_doc_get', { name: 'ghost.md' })
+      check('unknown doc error names the store', getGhost.error !== undefined && /ghost\.md/.test(getGhost.error) && /available:/.test(getGhost.error), JSON.stringify(getGhost))
+      const upsert = await boss.call('bridge_doc_put', { name: 'spec.md', text: 'Ship the hub. v2' })
+      check('upsert keeps createdAt and replaces the text', upsert.ok === true && upsert.doc.createdAt === putSpec.doc.createdAt && upsert.doc.updatedAt >= upsert.doc.createdAt, JSON.stringify(upsert))
+      const delByPlain = await ann.callRaw('bridge_doc_delete', { name: 'team notes.md' })
+      check('non-manager doc delete refused', delByPlain.error !== undefined && /manager/.test(delByPlain.error), JSON.stringify(delByPlain))
+      const delOk = await boss.call('bridge_doc_delete', { name: 'team notes.md' })
+      check('manager deletes a doc', delOk.ok === true && delOk.existed === true, JSON.stringify(delOk))
+      const delAgain = await boss.call('bridge_doc_delete', { name: 'team notes.md' })
+      check('deleting a gone doc is an idempotent ok', delAgain.ok === true && delAgain.existed === false, JSON.stringify(delAgain))
+
+      const ghostTask = await ann.callRaw('bridge_task', { to: 'bot1', prompt: 'changelog', docs: ['ghost.md'] })
+      check('unknown doc names refuse a task AT DELEGATION', ghostTask.error !== undefined && /unknown docs: ghost\.md/.test(ghostTask.error), JSON.stringify(ghostTask))
+      const tooMany = await ann.callRaw('bridge_task', { to: 'bot1', prompt: 'many', docs: Array(9).fill('spec.md') })
+      check('more than 8 docs on one task refused', tooMany.error !== undefined && /at most 8 documents/.test(tooMany.error), JSON.stringify(tooMany))
+      const task2 = await ann.call('bridge_task', { to: 'bot1', prompt: 'write the changelog', docs: ['spec.md'], priority: 1 })
+      const editQueued = await ann.call('bridge_task_edit', { ref: task2.id, prompt: 'write the RELEASE notes', priority: 2 })
+      check('sender edits a live task (ledger shows the new prompt)', editQueued.task?.prompt === 'write the RELEASE notes' && editQueued.task?.priority === 2, JSON.stringify(editQueued.task).slice(0, 300))
+      const bot1Mail = await bot1.call('bridge_poll')
+      const wake = bot1Mail.messages.find(m => m.id === task2.id)
+      check(
+        'a queued wake is rewritten in place (edited prompt + docs line + new priority)',
+        wake?.content?.prompt === 'write the RELEASE notes\n\nRead docs (bridge_doc_get): spec.md' && wake?.content?.docs?.join(',') === 'spec.md' && wake?.priority === 2,
+        JSON.stringify(wake).slice(0, 400),
+      )
+      const ledger2 = await ann.call('bridge_task_status', { ref: task2.id })
+      check('the ledger keeps the prompt WITHOUT the docs line and carries docs', ledger2.task?.prompt === 'write the RELEASE notes' && ledger2.task?.docs?.join(',') === 'spec.md', JSON.stringify(ledger2.task).slice(0, 300))
+      const same = await ann.callRaw('bridge_task_edit', { ref: task2.id, prompt: 'write the RELEASE notes' })
+      check('an edit that changes nothing refuses', same.error !== undefined && /nothing to edit/.test(same.error), JSON.stringify(same))
+
+      const task3 = await ann.call('bridge_task', { to: 'bot2', prompt: 'v1 prompt' })
+      await bot2.call('bridge_poll')
+      const hijack = await bot2.callRaw('bridge_task_edit', { ref: task3.id, prompt: 'hijack' })
+      check('an assignee that is not the sender cannot edit', hijack.error !== undefined && /sender or a manager/.test(hijack.error), JSON.stringify(hijack))
+      const mgrEdit = await boss.call('bridge_task_edit', { ref: task3.id, prompt: 'v2 prompt' })
+      check('a manager edits any task', mgrEdit.task?.prompt === 'v2 prompt', JSON.stringify(mgrEdit).slice(0, 200))
+      const bot2Notice = await bot2.call('bridge_wait', { timeoutMs: 1500 })
+      check(
+        'a delivered assignee gets a from:hub notice naming the change',
+        bot2Notice.type === 'message' && bot2Notice.message?.kind === 'notice' && bot2Notice.message?.from === 'hub' && /edited by boss/.test(bot2Notice.message?.content?.message ?? '') && /«v2 prompt»/.test(bot2Notice.message?.content?.message ?? ''),
+        JSON.stringify(bot2Notice).slice(0, 400),
+      )
+
+      const task5 = await ann.call('bridge_task', { to: 'bot2', prompt: 'finish me' })
+      await bot2.call('bridge_poll')
+      await bot2.call('bridge_ack', { ref: task5.id, status: 'done' })
+      const editDone = await ann.callRaw('bridge_task_edit', { ref: task5.id, prompt: 'too late' })
+      check('editing a terminal task refuses', editDone.error !== undefined && /finished task cannot be edited/.test(editDone.error), JSON.stringify(editDone))
+      const delLive = await ann.callRaw('bridge_task_delete', { ref: task3.id })
+      check('deleting a live task refuses with cancel-first', delLive.error !== undefined && /cancel it before deleting/.test(delLive.error), JSON.stringify(delLive))
+      const delStranger = await zed.callRaw('bridge_task_delete', { ref: task5.id })
+      check('a stranger cannot delete another peer\'s task row', delStranger.error !== undefined && /sender or a manager/.test(delStranger.error), JSON.stringify(delStranger))
+      const delAdmin = await boss.call('bridge_task_delete', { ref: task5.id })
+      check('manager deletes a terminal ledger row', delAdmin.ok === true && delAdmin.deleted === task5.id, JSON.stringify(delAdmin))
+      const goneStatus = await ann.callRaw('bridge_task_status', { ref: task5.id })
+      check('the deleted row reads as an unknown task', goneStatus.error !== undefined && /unknown task/.test(goneStatus.error), JSON.stringify(goneStatus))
+      const w4History = await boss.call('bridge_history', { peer: 'all', limit: 50 })
+      check('deleting the ledger leaves the message record intact', w4History.messages.some(m => m.id === task5.id), JSON.stringify(w4History.messages.map(m => m.id)).slice(0, 300))
+
+      const task6 = await ann.call('bridge_task', { to: 'bot1', prompt: 'stop this' })
+      await bot1.call('bridge_poll')
+      const cancelByZed = await zed.callRaw('bridge_task_cancel', { ref: task6.id, reason: 'not mine' })
+      check('a non-manager stranger cannot cancel another peer\'s task', cancelByZed.error !== undefined && /sender or an assignee/.test(cancelByZed.error), JSON.stringify(cancelByZed))
+      const cancelByBoss = await boss.call('bridge_task_cancel', { ref: task6.id, reason: 'overruled' })
+      check('a manager cancels any task', cancelByBoss.ok === true, JSON.stringify(cancelByBoss))
+      const task6View = await ann.call('bridge_task_status', { ref: task6.id })
+      const cancelEvent = task6View.task?.acks?.[task6View.task.acks.length - 1]
+      check(
+        'the manager cancel is recorded under the manager id and settles the task',
+        task6View.task?.status === 'canceled' && cancelEvent?.from === 'boss' && cancelEvent?.status === 'canceled',
+        JSON.stringify(task6View.task?.acks).slice(0, 300),
+      )
+      const stopMsg = await bot1.call('bridge_wait', { timeoutMs: 1500 })
+      check('the assignee is told to stop (ack from the manager)', stopMsg.type === 'message' && stopMsg.message?.kind === 'ack' && stopMsg.message?.from === 'boss' && stopMsg.message?.content?.status === 'canceled', JSON.stringify(stopMsg).slice(0, 300))
+      const task7 = await ann.call('bridge_task', { to: 'bot2', prompt: 'own cancel still works' })
+      const cancelSelf = await ann.call('bridge_task_cancel', { ref: task7.id })
+      check('the sender still cancels its own task', cancelSelf.ok === true, JSON.stringify(cancelSelf))
+
+      {
+        const res = await fetch(w4Base, { headers: { Accept: 'text/event-stream', 'Mcp-Session-Id': ann.sessionId() } })
+        const reader = res.body.getReader()
+        const decoder = new TextDecoder()
+        let text = ''
+        await reader.read() // the ": connected" comment
+        const readUntil = async (pattern, timeoutMs = 3000) => {
+          const deadline = Date.now() + timeoutMs
+          while (!text.includes(pattern) && Date.now() < deadline) {
+            const c = await reader.read()
+            if (c.done) return false
+            text += decoder.decode(c.value, { stream: true })
+          }
+          return text.includes(pattern)
+        }
+        const taskS = await ann.call('bridge_task', { to: 'zed', prompt: 'witness' })
+        const sawCreate = await readUntil(`"taskId":"${taskS.id}"`)
+        text = ''
+        await ann.call('bridge_task_edit', { ref: taskS.id, prompt: 'witness v2' })
+        // Liveness proof BEFORE the negative read: a roster edit pushes
+        // peers_changed to every stream, so a silent stream cannot pass by dying.
+        await ann.call('bridge_rename', { alias: 'Ann' })
+        const sawAlive = await readUntil('"event":"peers_changed"')
+        const sawEditPush = await readUntil('"event":"task_changed"', 500)
+        await zed.call('bridge_poll')
+        await zed.call('bridge_ack', { ref: taskS.id, status: 'working' })
+        const sawAckPush = await readUntil('"a2aState":"working"')
+        check(
+          'an edit emits no task_changed while a real status move still does',
+          sawCreate && sawAlive && !sawEditPush && sawAckPush,
+          `create=${sawCreate} alive=${sawAlive} edit=${sawEditPush} ack=${sawAckPush} ${text.slice(-300)}`,
+        )
+        await reader.cancel()
+      }
+
+      await boss.call('bridge_doc_delete', { name: 'spec.md' })
+      for (let i = 1; i <= 100; i++) await boss.call('bridge_doc_put', { name: `d${i}.md`, text: `doc ${i}` })
+      const overFull = await boss.callRaw('bridge_doc_put', { name: 'overflow.md', text: 'one too many' })
+      check('the store caps at 100 docs and says so (no silent eviction)', overFull.error !== undefined && /store is full/.test(overFull.error), JSON.stringify(overFull))
+    } finally {
+      hubW4.close()
+    }
+  }
+
   console.log('== persistence (sqlite db) ==')
   const dbFile = `${tmpdir()}/hub-state-test-${Date.now()}.db`
   // Last message of the reply chain built before the restart — after the
   // restart its id is used to try (and fail) to extend the chain past MAX_HOP.
   let chainMsg
+  // Task id of the docs-bearing delegation made before the restart; after it
+  // the queued wake and the ledger row must still carry the doc reference.
+  let docsTask
   const hubDbA = startHub({ port: 19008, waitTimeoutMs: 2000, maxQueue: 10, historyLimit: 20, connectedWindowMs: 60_000, db: dbFile }, { info: () => {}, warn: () => {} })
   try {
     const base = 'http://127.0.0.1:19008/mcp'
@@ -1989,6 +2151,12 @@ try {
       })
     }
     check('hop chain of 5 is built before the restart', chainMsg.hop === 5, JSON.stringify(chainMsg))
+    // Docs live on the default managerPeers list: a client named hub-admin
+    // auto-registers as a manager and can write the store.
+    const adminA = makeClient('hub-admin', base)
+    await adminA.init()
+    await adminA.call('bridge_doc_put', { name: 'runbook.md', text: '重启后还在的文档' })
+    docsTask = await adminA.call('bridge_task', { to: 'alice', prompt: 'read the runbook', docs: ['runbook.md'] })
     // bob never polls → the message stays queued; close flushes everything.
   } finally {
     hubDbA.close()
@@ -2016,6 +2184,12 @@ try {
     check('group membership edit restored from sqlite', groups.groups.some(g => g.id === 'ops' && g.members.includes('carol')), JSON.stringify(groups))
     const tasks = await alice.call('bridge_tasks', { role: 'sent' })
     check('task ledger restored from sqlite', tasks.tasks.some(t => t.prompt === '重启后还在' && t.status === 'pending' && t.threadId === 'db-thread'), JSON.stringify(tasks.tasks.map(t => ({ p: t.prompt, s: t.status }))))
+    const docAfter = await bob.call('bridge_doc_get', { name: 'runbook.md' })
+    check('shared docs survive a sqlite restart', docAfter.doc?.text === '重启后还在的文档' && docAfter.doc?.from === 'hub-admin', JSON.stringify(docAfter).slice(0, 200))
+    const aliceWake = (await alice.call('bridge_poll')).messages.find(m => m.id === docsTask.id)
+    check('a restored queued wake still carries its docs line', aliceWake?.content?.prompt?.includes('Read docs (bridge_doc_get): runbook.md') === true && aliceWake?.content?.docs?.join(',') === 'runbook.md', JSON.stringify(aliceWake).slice(0, 400))
+    const docsLedger = await alice.call('bridge_task_status', { ref: docsTask.id })
+    check('the restored ledger row keeps docs and the original prompt', docsLedger.task?.docs?.join(',') === 'runbook.md' && docsLedger.task?.prompt === 'read the runbook', JSON.stringify(docsLedger.task).slice(0, 300))
     const chain6 = await alice.call('bridge_chat', { to: 'bob', message: 'chain-6', ref: chainMsg.id })
     check('hop depth survives a sqlite restart (continues at 6, not reset to 1)', chain6.hop === 6, JSON.stringify(chain6))
   } finally {

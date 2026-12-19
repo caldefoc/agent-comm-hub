@@ -45,7 +45,7 @@ export * from './protocol.js'
 export const SERVER_NAME = 'agent-comm-hub'
 
 /** Current package version (kept in sync with package.json). */
-export const SERVER_VERSION = '0.11.0'
+export const SERVER_VERSION = '0.12.0'
 
 /** Default bind address; keep loopback unless you know why not. */
 export const DEFAULT_HOST = '127.0.0.1'
@@ -411,7 +411,7 @@ export function startHub(config: Partial<HubConfig> = {}, log: HubLogger = conso
     if (dbDirty && dbStore !== undefined) {
       dbDirty = false
       try {
-        dbStore.flush({ mailboxes: hub.exportMailboxes(), profiles: hub.exportProfiles(), groups: hub.exportGroups(), tasks: hub.exportTasks() })
+        dbStore.flush({ mailboxes: hub.exportMailboxes(), profiles: hub.exportProfiles(), groups: hub.exportGroups(), tasks: hub.exportTasks(), docs: hub.exportDocs() })
       } catch (error) {
         // Crash so the supervisor restarts from the last committed state
         // instead of serving (and acking) writes that are not durable.
@@ -627,11 +627,14 @@ export function startHub(config: Partial<HubConfig> = {}, log: HubLogger = conso
       // `importGroups` refuses an id a peer or profile already holds.
       const restoredGroups = hub.importGroups(state.groups)
       const restoredTasks = hub.importTasks(state.tasks)
+      const restoredDocs = hub.importDocs(state.docs)
       const restoredQueued = hub.importMailboxes(state.mailboxes)
       if (restoredMessages + restoredQueued + restoredGroups > 0) {
         log.info(`state restored from ${resolved.db}: ${restoredMessages} message(s), ${restoredQueued} queued, ${restoredGroups} group(s)`)
         dbDirty = true
       }
+      if (restoredTasks > 0) log.info(`task ledger restored: ${restoredTasks} task(s) from ${resolved.db}`)
+      if (restoredDocs > 0) log.info(`shared docs restored: ${restoredDocs} document(s) from ${resolved.db}`)
     } catch (error) {
       // A configured database that cannot be opened must not silently downgrade
       // to memory-only: accepted messages would be lost on restart.
@@ -769,7 +772,7 @@ export function startHub(config: Partial<HubConfig> = {}, log: HubLogger = conso
       flushSaves()
       if (dbStore !== undefined) {
         try {
-          dbStore.close({ mailboxes: hub.exportMailboxes(), profiles: hub.exportProfiles(), groups: hub.exportGroups(), tasks: hub.exportTasks() })
+          dbStore.close({ mailboxes: hub.exportMailboxes(), profiles: hub.exportProfiles(), groups: hub.exportGroups(), tasks: hub.exportTasks(), docs: hub.exportDocs() })
         } catch (error) {
           log.warn(`sqlite close failed: ${(error as Error).message}`)
         }

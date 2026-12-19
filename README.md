@@ -257,7 +257,7 @@ with `agent-comm-hub setup --remove` (or only refresh skills via
 | `bridge_unregister(peer?)` | Leave the hub (removes peer, queue, and session binding; stays off until an explicit register). With `peer`, kicks that peer (manager) |
 | `bridge_chat(to, message, threadId?, priority?, ref?, expiresAt?)` | Send a chat message; `to: "all"` broadcasts. `expiresAt` is an absolute epoch-ms deadline: a message still undelivered after it is dropped and counted, not delivered late. `priority` (0\|1\|2, default 0) orders the recipient's mailbox |
 | `bridge_notice(to, message, level?)` | Send a system-flavoured notice (`info`/`warn`/`error`) — read as a status, not as chat; creates no task |
-| `bridge_task(to, prompt, context?, deliverable?, timeoutMs?, threadId?, ref?, expiresAt?)` | Delegate a structured task (`timeoutMs` is the assignee's SLA once it arrives; `expiresAt` is the delivery deadline) |
+| `bridge_task(to, prompt, context?, deliverable?, timeoutMs?, threadId?, ref?, expiresAt?, priority?, docs?)` | Delegate a structured task (`timeoutMs` is the assignee's SLA once it arrives; `expiresAt` is the delivery deadline; `docs` attaches up to 8 shared-document names — the wake then says what to `bridge_doc_get`) |
 | `bridge_ack(ref, status, note?, progress?, artifacts?)` | Acknowledge a task (`accepted`/`working`/`input-required`/`rejected`/`done`/`failed`), routed back to the original sender and folded into the ledger. `artifacts` (`[{name, mimeType?, text?\|url?}]`) is where the result goes; only the task's assignee may move its ledger |
 | `bridge_wait(from?, ref?, threadId?, timeoutMs?, ack?, maxMessages?, statuses?, terminalOnly?)` | Long-poll for the next message (default 30 s). `ref` matches that task's ack **or** the chat an assignee answers with; `statuses`/`terminalOnly` narrow it to a terminal ack. `ack: "manual"` leases it instead of consuming it; `maxMessages > 1` returns `{type:"messages", messages:[…]}` in one call |
 | `bridge_poll(from?, ack?)` | Non-blocking drain of queued messages (`ack: "manual"` leases them) |
@@ -268,13 +268,19 @@ with `agent-comm-hub setup --remove` (or only refresh skills via
 | `bridge_history(peer?, limit?, channel?)` | Recent messages (context refresh after reconnect) |
 | `bridge_tasks(role?, status?, limit?, peer?)` | Task ledger rows you sent or received |
 | `bridge_task_status(ref)` | One task's state, per-assignee rows and the full ack timeline (also carries the A2A aliases `taskId` / `contextId` / `a2aState`) |
-| `bridge_task_cancel(ref, reason?)` | Cancel a task — either side may; routed to the other side and terminal |
+| `bridge_task_cancel(ref, reason?)` | Cancel a task — the sender, an assignee, or (any task) a hub manager; routed to the assignees and terminal |
+| `bridge_task_edit(ref, prompt?, context?, deliverable?, priority?)` | Amend a **live** task (sender or manager): queued wakes are rewritten in place, already-delivered assignees get a `from:"hub"` notice; terminal tasks are refused |
+| `bridge_task_delete(ref)` | Remove a **terminal** ledger row (sender or manager); non-terminal → cancel it first. Message history stays |
+| `bridge_docs()` | List the hub's shared documents (name, size, author, timestamps — no bodies). Every peer may read |
+| `bridge_doc_get(name)` | One document's full text |
+| `bridge_doc_put(name, text)` | Write/overwrite a shared document (manager only; plain text, ≤256 KB, ≤100 docs hub-wide) |
+| `bridge_doc_delete(name)` | Delete a shared document (manager only; idempotent) |
 | `bridge_task_input(ref, input)` | Answer an `input-required` interrupt; the task resumes to `working` |
 | `bridge_announce(card)` | Say what you can do (skills, `acceptsTasks`, modes, runner) |
 | `bridge_discover(skill?, tag?, acceptsTasks?, idleOnly?)` | Find a peer to hand work to, with its current load |
 | `bridge_group_create` · `bridge_group_send` · `bridge_group_list` · `bridge_group_delete` · `bridge_group_add_member` · `bridge_group_remove_member` | Named channels for a subset of peers |
 
-That is the full 28 message + observability + group tools; the 11 control tools are below. (39 in total and symmetric on every side — see [ARCHITECTURE.md](ARCHITECTURE.md) §4.)
+That is the full 34 message + observability + group + shared-doc tools; the 11 control tools are below. (45 in total and symmetric on every side — see [ARCHITECTURE.md](ARCHITECTURE.md) §4.)
 
 Two peer ids are reserved and cannot be registered or renamed into: `all` (broadcast) and `hub` (the hub's own drop notices — `bridge_wait { from: "hub" }` subscribes to them).
 
@@ -487,7 +493,7 @@ const hub = startHub({ port: 18764 }, console) // returns { hub, registry, serve
 ```bash
 pnpm install
 pnpm typecheck        # tsc --noEmit (strict)
-pnpm test             # test suite (446 checks: 286 smoke + 46 setup + 11 ops + 35 herdr + 33 discover + 35 e2e)
+pnpm test             # test suite (486 checks: 326 smoke + 46 setup + 11 ops + 35 herdr + 33 discover + 35 e2e)
 npm run build:admin   # admin/ workspace (npm) → single-file assets/admin.html
 pnpm run build        # esbuild → lib/{cli,index,setup}.js (zero deps)
 pnpm pack             # build + npm pack (publishing artifact)
@@ -538,4 +544,4 @@ Tests cover registration, duplicate rejection, chat routing, sender-filtered wai
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Contributions welcome: keep the 446-check suite green (`pnpm test`) and zero runtime dependencies. Architecture: [ARCHITECTURE.md](ARCHITECTURE.md).
+MIT — see [LICENSE](LICENSE). Contributions welcome: keep the 486-check suite green (`pnpm test`) and zero runtime dependencies. Architecture: [ARCHITECTURE.md](ARCHITECTURE.md).

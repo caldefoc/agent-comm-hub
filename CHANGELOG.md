@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.12.0 (2026-12-19)
+
+- **Task mutation authority: edit any live task, delete any finished one.**
+  `bridge_task_edit { ref, prompt?, context?, deliverable?, priority? }` — open to
+  the task's sender and to managers — changes a NON-terminal task: a wake still
+  sitting in a mailbox is rewritten in place and re-sorted under the new priority,
+  while an assignee that already received it gets a `from: "hub"` notice (hub
+  notices bypass every wait filter, so no waiter can miss the change). Edits
+  invent no ack-timeline entries and never fire `task_changed` — the status did
+  not move. `bridge_task_cancel` now accepts a manager for ANY task and runs the
+  sender path: every live assignee is stopped and notified. `bridge_task_delete`
+  removes terminal rows only — the ledger stops accumulating stale clutter while
+  the message history stays as the conversation record.
+- **Shared-document store.** `bridge_doc_put` / `bridge_doc_delete` are
+  manager-only; `bridge_docs` (summaries, no bodies) and `bridge_doc_get` (full
+  text) are open to every peer. Caps: 100 documents hub-wide, 256 KB per
+  document (plain text only). `bridge_task { docs }` attaches up to 8 documents
+  by name, refuses unknown names AT DELEGATION, and the delivered wake carries a
+  `Read docs (bridge_doc_get): …` line — the ledger keeps the original prompt.
+  Documents persist with the task ledger, so they survive a restart.
+- **Admin console: task authority, shared documents, ledger aging.** Task rows
+  gained Edit / Delete / Cancel buttons, shown to the task's sender or a manager,
+  with the delegate and edit forms attaching shared docs as chips (max 8). A
+  created column shows each task's date and age. A new Shared documents panel
+  lists the store with a manager upload form (paste or pick a `.txt`/`.md`
+  file), a full-text viewer with copy, and delete. The console now resolves its
+  own peer id from the token (a no-op `bridge_register`) instead of assuming a
+  fixed name, and a failed ledger read no longer breaks the whole refresh —
+  non-manager tokens get the full read-only dashboard.
+
 ## 0.11.0 (2026-10-29)
 
 - **Only a task's assignee can move its ledger**: an ack from any other peer is

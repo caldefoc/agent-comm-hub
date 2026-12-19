@@ -9,6 +9,7 @@ import {
   McpClient,
   adminApi,
   type BridgeMessage,
+  type DocRow,
   type PeerRow,
   type TaskRow,
   type TokenRow,
@@ -23,8 +24,10 @@ const TOKEN_KEY = 'hub-admin-token'
 type ConnState = 'off' | 'ok' | 'err'
 /** Mirrors the hub's TERMINAL_TASK_STATUSES (src/protocol.ts). */
 const TERMINAL_TASK = ['rejected', 'done', 'failed', 'timeout', 'canceled']
-/** The peer id the admin console itself registers as (clientInfo.name). */
-const ADMIN_PEER = 'hub-admin'
+/** The hub's per-document text cap (protocol MAX_DOC_BYTES) — the picker
+ * checks it locally so an oversized upload fails with a clear toast instead
+ * of a round trip. */
+const DOC_LIMIT_BYTES = 256 * 1024
 /** `/admin/api` availability: the token table only exists in remote mode. */
 type TokenApiState = 'unknown' | 'ok' | 'off' | 'err'
 
@@ -186,8 +189,29 @@ export function App(): React.JSX.Element {
   const [locale, setLocaleState] = useState<Locale>(getLocale)
   const [formTaskTo, setFormTaskTo] = useState('')
   const [formTaskPrompt, setFormTaskPrompt] = useState('')
+  const [formTaskDocs, setFormTaskDocs] = useState<string[]>([])
   const [assigning, setAssigning] = useState(false)
   const [pendingCancel, setPendingCancel] = useState<string | null>(null)
+  // The peer id the hub bound THIS session to. With a token login it is the
+  // token's peer (e.g. "overseer"), not the clientInfo name — the sender-side
+  // action gates must compare against this, never a hardcoded id.
+  const [myPeer, setMyPeer] = useState<string | null>(null)
+  // Successful `bridge_tasks { peer: 'all' }` = manager rights (same gate the
+  // hub enforces), so the console learns its role instead of assuming it.
+  const [isManager, setIsManager] = useState(false)
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [formEditPrompt, setFormEditPrompt] = useState('')
+  const [formEditContext, setFormEditContext] = useState('')
+  const [formEditDeliverable, setFormEditDeliverable] = useState('')
+  const [formEditPriority, setFormEditPriority] = useState('none')
+  const [savingEdit, setSavingEdit] = useState(false)
+  const [pendingDeleteTask, setPendingDeleteTask] = useState<string | null>(null)
+  const [docsList, setDocsList] = useState<DocRow[]>([])
+  const [formDocName, setFormDocName] = useState('')
+  const [formDocText, setFormDocText] = useState('')
+  const [uploadingDoc, setUploadingDoc] = useState(false)
+  const [viewingDoc, setViewingDoc] = useState<{ name: string; text: string } | null>(null)
+  const [pendingDocDelete, setPendingDocDelete] = useState<string | null>(null)
   const { toasts, showToast, updateToast, dismissToast } = useAnimatedToastStack({ defaultDuration: 4200 })
 
   const switchLocale = useCallback((): void => {
@@ -239,17 +263,32 @@ export function App(): React.JSX.Element {
     if (!silent) setBusy(true)
     const client = clientFor(endpoint, token)
     try {
-      const [status, roster, history, ledger, channels] = await Promise.all([
+      const [status, roster, history, channels, docs, me] = await Promise.all([
         client.status(),
         client.peers(),
         client.history(40),
-        client.tasks(40),
         client.groups(),
+        client.docs(),
+        client.whoami().catch(() => ({ peerId: undefined as string | undefined })),
       ])
+      // The ledger read is separate because it is the only manager-gated call
+      // in here: a non-manager token must still get a working console (roster,
+      // feed, docs), just with sender-scoped row actions. Success doubles as
+      // the manager proof — it is the same gate the hub enforces.
+      let isManagerNow = false
+      try {
+        const ledger = await client.tasks(40)
+        setTasks(ledger.tasks ?? [])
+        isManagerNow = true
+      } catch {
+        setTasks([])
+      }
+      setIsManager(isManagerNow)
+      if (typeof me.peerId === 'string') setMyPeer(me.peerId)
       setPeers(roster.peers ?? [])
       setHistoryLimit(typeof status.historyLimit === 'number' ? status.historyLimit : null)
       setMessages(history.messages ?? [])
-      setTasks(ledger.tasks ?? [])
+      setDocsList(docs.docs ?? [])
       setGroups(channels.groups ?? [])
       setConn('ok')
       window.localStorage.setItem(ENDPOINT_KEY, endpoint)
@@ -397,16 +436,17 @@ export function App(): React.JSX.Element {
     }
     setAssigning(true)
     try {
-      await clientFor(endpoint, token).delegateTask(to, prompt)
+      await clientFor(endpoint, token).delegateTask(to, prompt, formTaskDocs)
       showToast({ title: t('tasks.assigned', { to }), status: 'success' })
       setFormTaskPrompt('')
+      setFormTaskDocs([])
       await refresh()
     } catch (error) {
       showToast({ title: t('tasks.assignFailed'), description: messageOf(error), status: 'error' })
     } finally {
       setAssigning(false)
     }
-  }, [clientFor, endpoint, formTaskPrompt, formTaskTo, refresh, showToast, token])
+  }, [clientFor, endpoint, formTaskDocs, formTaskPrompt, formTaskTo, refresh, showToast, token])
 
   const checkTask = useCallback(
     async (id: string): Promise<void> => {
@@ -445,6 +485,116 @@ export function App(): React.JSX.Element {
       }
     },
     [clientFor, endpoint, refresh, showToast, token],
+  )
+
+  const startEdit = useCallback((row: TaskRow): void => {
+    setEditingId(row.id)
+    setFormEditPrompt(row.prompt)
+    setFormEditContext(row.context ?? '')
+    setFormEditDeliverable(row.deliverable ?? '')
+    setFormEditPriority(typeof row.priority === 'number' ? String(row.priority) : 'none')
+  }, [])
+
+  const saveEdit = useCallback(async (): Promise<void> => {
+    if (editingId === null) return
+    const row = tasks.find((task) => task.id === editingId)
+    if (row === undefined) {
+      setEditingId(null)
+      return
+    }
+    const patch: { prompt?: string; context?: string; deliverable?: string; priority?: number } = {}
+    if (formEditPrompt.trim() !== '' && formEditPrompt !== row.prompt) patch.prompt = formEditPrompt
+    if (formEditContext !== (row.context ?? '')) patch.context = formEditContext
+    if (formEditDeliverable !== (row.deliverable ?? '')) patch.deliverable = formEditDeliverable
+    if (formEditPriority !== 'none' && Number(formEditPriority) !== row.priority) patch.priority = Number(formEditPriority)
+    if (Object.keys(patch).length === 0) {
+      showToast({ title: t('tasks.nothingToEdit'), status: 'info' })
+      return
+    }
+    setSavingEdit(true)
+    try {
+      await clientFor(endpoint, token).editTask(editingId, patch)
+      showToast({ title: t('tasks.edited', { id: editingId.slice(0, 8) }), description: t('tasks.editedHint'), status: 'success' })
+      setEditingId(null)
+      await refresh()
+    } catch (error) {
+      showToast({ title: t('tasks.editFailed'), description: messageOf(error), status: 'error' })
+    } finally {
+      setSavingEdit(false)
+    }
+  }, [clientFor, editingId, endpoint, formEditContext, formEditDeliverable, formEditPriority, formEditPrompt, refresh, showToast, tasks, token])
+
+  const deleteTask = useCallback(
+    async (id: string): Promise<void> => {
+      setPendingDeleteTask(null)
+      try {
+        await clientFor(endpoint, token).deleteTask(id)
+        showToast({ title: t('tasks.deleted', { id: id.slice(0, 8) }), status: 'success' })
+        await refresh()
+      } catch (error) {
+        showToast({ title: t('tasks.deleteFailed'), description: messageOf(error), status: 'error' })
+      }
+    },
+    [clientFor, endpoint, refresh, showToast, token],
+  )
+
+  const uploadDoc = useCallback(async (): Promise<void> => {
+    const name = formDocName.trim()
+    if (name === '' || formDocText === '') {
+      showToast({ title: t('docs.missing'), status: 'error' })
+      return
+    }
+    setUploadingDoc(true)
+    try {
+      await clientFor(endpoint, token).docPut(name, formDocText)
+      showToast({ title: t('docs.saved', { name }), status: 'success' })
+      setFormDocName('')
+      setFormDocText('')
+      await refresh()
+    } catch (error) {
+      showToast({ title: t('docs.saveFailed'), description: messageOf(error), status: 'error' })
+    } finally {
+      setUploadingDoc(false)
+    }
+  }, [clientFor, endpoint, formDocName, formDocText, refresh, showToast, token])
+
+  const pickDocFile = useCallback(
+    async (file: File): Promise<void> => {
+      if (file.size > DOC_LIMIT_BYTES) {
+        showToast({ title: t('docs.tooBig', { name: file.name }), status: 'error' })
+        return
+      }
+      setFormDocName(file.name)
+      setFormDocText(await file.text())
+    },
+    [showToast],
+  )
+
+  const openDoc = useCallback(
+    async (name: string): Promise<void> => {
+      try {
+        const read = await clientFor(endpoint, token).docGet(name)
+        setViewingDoc({ name: read.doc.name, text: read.doc.text })
+      } catch (error) {
+        showToast({ title: t('docs.readFailed'), description: messageOf(error), status: 'error' })
+      }
+    },
+    [clientFor, endpoint, showToast, token],
+  )
+
+  const deleteDoc = useCallback(
+    async (name: string): Promise<void> => {
+      setPendingDocDelete(null)
+      try {
+        await clientFor(endpoint, token).docDelete(name)
+        showToast({ title: t('docs.deleted', { name }), status: 'success' })
+        if (viewingDoc?.name === name) setViewingDoc(null)
+        await refresh()
+      } catch (error) {
+        showToast({ title: t('docs.deleteFailed'), description: messageOf(error), status: 'error' })
+      }
+    },
+    [clientFor, endpoint, refresh, showToast, token, viewingDoc],
   )
 
   const peerColumns = useMemo<Array<TableColumn<PeerRow>>>(
@@ -582,10 +732,37 @@ export function App(): React.JSX.Element {
         ),
       },
       {
+        key: 'created',
+        header: t('col.created'),
+        width: '132px',
+        sortable: true,
+        sortValue: (row) => row.createdAt,
+        cell: (row) => {
+          // "Dec 16 · 3d" — absolute date first so staleness survives sorting,
+          // compact age second so a same-day cluster stays readable.
+          const date = new Date(row.createdAt).toLocaleDateString(locale === 'zh-CN' ? 'zh-CN' : 'en-US', {
+            month: 'short',
+            day: 'numeric',
+          })
+          const days = Math.floor((Date.now() - row.createdAt) / 86_400_000)
+          const age = days >= 1 ? t('time.dAge', { n: days }) : relTime(row.createdAt)
+          return (
+            <span className="cell-dim" title={clockTime(row.createdAt)}>
+              {date} · {age}
+            </span>
+          )
+        },
+      },
+      {
         key: 'prompt',
         header: t('col.task'),
         cell: (row) => (
-          <span title={row.prompt}>{row.prompt === '' ? '—' : row.prompt}</span>
+          <span title={row.prompt}>
+            {row.prompt === '' ? '—' : row.prompt}
+            {row.docs !== undefined && row.docs.length > 0 ? (
+              <span className="cell-dim"> · docs×{row.docs.length}</span>
+            ) : null}
+          </span>
         ),
       },
       {
@@ -619,7 +796,7 @@ export function App(): React.JSX.Element {
       {
         key: 'actions',
         header: t('tasks.colActions'),
-        width: '170px',
+        width: '268px',
         align: 'right',
         cell: (row) =>
           pendingCancel === row.id ? (
@@ -631,21 +808,49 @@ export function App(): React.JSX.Element {
                 {t('tasks.confirmCancel')}
               </Button>
             </div>
-          ) : (
+          ) : pendingDeleteTask === row.id ? (
             <div className="cell-actions">
-              <Button size="sm" variant="ghost" onClick={() => void checkTask(row.id)}>
-                {t('tasks.check')}
+              <Button size="sm" variant="ghost" onClick={() => setPendingDeleteTask(null)}>
+                {t('btn.cancel')}
               </Button>
-              {row.from === ADMIN_PEER && !TERMINAL_TASK.includes(row.status) ? (
-                <Button size="sm" variant="ghost" onClick={() => setPendingCancel(row.id)}>
-                  {t('tasks.cancel')}
-                </Button>
-              ) : null}
+              <Button size="sm" variant="secondary" onClick={() => void deleteTask(row.id)}>
+                {t('tasks.confirmDelete')}
+              </Button>
             </div>
+          ) : (
+            (() => {
+              // Managers may act on any row (the hub enforces it); everyone
+              // else keeps the sender rule — against the peer the hub actually
+              // bound this session to, not a hardcoded console id.
+              const mayMutate = isManager || (myPeer !== null && row.from === myPeer)
+              const terminal = TERMINAL_TASK.includes(row.status)
+              return (
+                <div className="cell-actions">
+                  <Button size="sm" variant="ghost" onClick={() => void checkTask(row.id)}>
+                    {t('tasks.check')}
+                  </Button>
+                  {mayMutate && !terminal ? (
+                    <Button size="sm" variant="ghost" onClick={() => startEdit(row)}>
+                      {t('tasks.edit')}
+                    </Button>
+                  ) : null}
+                  {mayMutate && !terminal ? (
+                    <Button size="sm" variant="ghost" onClick={() => setPendingCancel(row.id)}>
+                      {t('tasks.cancel')}
+                    </Button>
+                  ) : null}
+                  {mayMutate && terminal ? (
+                    <Button size="sm" variant="ghost" onClick={() => setPendingDeleteTask(row.id)}>
+                      {t('tasks.delete')}
+                    </Button>
+                  ) : null}
+                </div>
+              )
+            })()
           ),
       },
     ],
-    [cancelTask, checkTask, locale, pendingCancel],
+    [cancelTask, checkTask, deleteTask, isManager, locale, myPeer, pendingCancel, pendingDeleteTask, startEdit],
   )
 
   const groupColumns = useMemo<Array<TableColumn<GroupRow>>>(
@@ -659,6 +864,69 @@ export function App(): React.JSX.Element {
       { key: 'createdBy', header: t('col.createdBy'), width: '140px', align: 'right', cell: (row) => <span className="cell-dim">{row.createdBy ?? '—'}</span> },
     ],
     [locale],
+  )
+
+  const docColumns = useMemo<Array<TableColumn<DocRow>>>(
+    () => [
+      {
+        key: 'name',
+        header: t('docs.colName'),
+        sortable: true,
+        cell: (row) => (
+          <div className="cell-stack">
+            <span className="cell-mono">{row.name}</span>
+            <span className="cell-dim">{row.from}</span>
+          </div>
+        ),
+      },
+      {
+        key: 'size',
+        header: t('docs.colSize'),
+        width: '84px',
+        sortable: true,
+        sortValue: (row) => row.size,
+        cell: (row) => (
+          <span className="cell-dim">{row.size >= 1024 ? `${(row.size / 1024).toFixed(1)} KB` : `${row.size} B`}</span>
+        ),
+      },
+      {
+        key: 'updated',
+        header: t('docs.colUpdated'),
+        width: '96px',
+        sortable: true,
+        sortValue: (row) => row.updatedAt,
+        cell: (row) => <span className="cell-dim">{relTime(row.updatedAt)}</span>,
+      },
+      {
+        key: 'actions',
+        header: '',
+        width: '180px',
+        align: 'right',
+        cell: (row) =>
+          pendingDocDelete === row.name ? (
+            <div className="cell-actions">
+              <Button size="sm" variant="ghost" onClick={() => setPendingDocDelete(null)}>
+                {t('btn.cancel')}
+              </Button>
+              <Button size="sm" variant="secondary" onClick={() => void deleteDoc(row.name)}>
+                {t('docs.confirmDelete')}
+              </Button>
+            </div>
+          ) : (
+            <div className="cell-actions">
+              <Button size="sm" variant="ghost" onClick={() => void openDoc(row.name)}>
+                {t('docs.view')}
+              </Button>
+              {isManager ? (
+                <Button size="sm" variant="ghost" onClick={() => setPendingDocDelete(row.name)}>
+                  {t('docs.delete')}
+                </Button>
+              ) : null}
+            </div>
+          ),
+      },
+    ],
+    [deleteDoc, isManager, locale, openDoc, pendingDocDelete],
   )
 
   return (
@@ -834,34 +1102,103 @@ export function App(): React.JSX.Element {
               <h2>{t('kpi.tasks')}</h2>
               <span className="hint">{t('tasks.hint')}</span>
             </header>
-            <div className="form-row">
-              <Select value={formTaskTo} onValueChange={setFormTaskTo} className="form-role">
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">all</SelectItem>
-                  {peers.map((p) => (
-                    <SelectItem value={p.id} key={p.id}>
-                      {p.id}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <Input
-                className="form-field"
-                placeholder={t('tasks.promptPlaceholder')}
-                value={formTaskPrompt}
-                onChange={setFormTaskPrompt}
-                spellCheck={false}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter') void delegateTask()
-                }}
-              />
-              <Button variant="primary" size="sm" disabled={assigning} onClick={() => void delegateTask()}>
-                {assigning ? t('tasks.assigning') : t('tasks.assign')}
-              </Button>
-            </div>
+            {editingId === null ? (
+              <>
+                <div className="form-row">
+                  <Select value={formTaskTo} onValueChange={setFormTaskTo} className="form-role">
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">all</SelectItem>
+                      {peers.map((p) => (
+                        <SelectItem value={p.id} key={p.id}>
+                          {p.id}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <Input
+                    className="form-field"
+                    placeholder={t('tasks.promptPlaceholder')}
+                    value={formTaskPrompt}
+                    onChange={setFormTaskPrompt}
+                    spellCheck={false}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') void delegateTask()
+                    }}
+                  />
+                  <Button variant="primary" size="sm" disabled={assigning} onClick={() => void delegateTask()}>
+                    {assigning ? t('tasks.assigning') : t('tasks.assign')}
+                  </Button>
+                </div>
+                {docsList.length === 0 ? null : (
+                  <div className="doc-chips" title={t('docs.attachHint')}>
+                    {docsList.map((d) => (
+                      <button
+                        type="button"
+                        key={d.name}
+                        className={`doc-chip ${formTaskDocs.includes(d.name) ? 'on' : ''}`}
+                        onClick={() =>
+                          setFormTaskDocs((cur) =>
+                            cur.includes(d.name)
+                              ? cur.filter((x) => x !== d.name)
+                              : cur.length >= 8
+                                ? cur
+                                : [...cur, d.name],
+                          )
+                        }
+                      >
+                        {d.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="edit-form">
+                <textarea
+                  className="form-textarea"
+                  placeholder={t('tasks.editPromptPlaceholder')}
+                  value={formEditPrompt}
+                  onChange={(event) => setFormEditPrompt(event.target.value)}
+                  rows={2}
+                />
+                <div className="form-row">
+                  <Input
+                    className="form-field"
+                    placeholder={t('tasks.editContextPlaceholder')}
+                    value={formEditContext}
+                    onChange={setFormEditContext}
+                    spellCheck={false}
+                  />
+                  <Input
+                    className="form-field"
+                    placeholder={t('tasks.editDeliverablePlaceholder')}
+                    value={formEditDeliverable}
+                    onChange={setFormEditDeliverable}
+                    spellCheck={false}
+                  />
+                  <Select value={formEditPriority} onValueChange={setFormEditPriority} className="form-role">
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">{t('tasks.priorityUnset')}</SelectItem>
+                      <SelectItem value="0">p0</SelectItem>
+                      <SelectItem value="1">p1</SelectItem>
+                      <SelectItem value="2">p2</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <Button variant="primary" size="sm" disabled={savingEdit} onClick={() => void saveEdit()}>
+                    {t('tasks.saveEdit')}
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => setEditingId(null)}>
+                    {t('btn.cancel')}
+                  </Button>
+                </div>
+              </div>
+            )}
             <DataTable<TaskRow>
               rows={tasks}
               columns={taskColumns}
@@ -948,6 +1285,89 @@ export function App(): React.JSX.Element {
               max={320}
               empty={t('groups.empty')}
             />
+          </section>
+
+          <section className="panel" id="docs">
+            <header>
+              <h2>{t('docs.title')}</h2>
+              <span className="hint">{isManager ? t('docs.hint') : t('docs.hintRead')}</span>
+            </header>
+            {isManager ? (
+              <div className="docs-form">
+                <div className="form-row">
+                  <Input
+                    className="form-field"
+                    placeholder={t('docs.namePlaceholder')}
+                    value={formDocName}
+                    onChange={setFormDocName}
+                    spellCheck={false}
+                  />
+                  <label className="btn-file" title={t('docs.pickFile')}>
+                    {t('docs.pickFile')}
+                    <input
+                      type="file"
+                      accept=".txt,.md,text/plain,text/markdown"
+                      onChange={(event) => {
+                        const file = event.target.files?.[0]
+                        if (file !== undefined) void pickDocFile(file)
+                        event.target.value = ''
+                      }}
+                      hidden
+                    />
+                  </label>
+                  <Button variant="primary" size="sm" disabled={uploadingDoc} onClick={() => void uploadDoc()}>
+                    {uploadingDoc ? t('docs.saving') : t('docs.save')}
+                  </Button>
+                </div>
+                <textarea
+                  className="form-textarea"
+                  placeholder={t('docs.textPlaceholder')}
+                  value={formDocText}
+                  onChange={(event) => setFormDocText(event.target.value)}
+                  spellCheck={false}
+                  rows={3}
+                />
+              </div>
+            ) : null}
+            <DataTable<DocRow>
+              rows={docsList}
+              columns={docColumns}
+              rowId={(row) => row.name}
+              rowHeight={44}
+              max={320}
+              empty={t('docs.empty')}
+            />
+            {viewingDoc === null ? null : (
+              <div className="doc-view">
+                <div className="snippet-bar">
+                  <span className="hint cell-mono">{viewingDoc.name}</span>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      void copyText(viewingDoc.text).then((ok) => {
+                        showToast({
+                          title: ok ? t('copy.docCopied') : t('copy.failed'),
+                          description: ok ? t('copy.pasteHint') : t('copy.manualHint'),
+                          status: ok ? 'success' : 'error',
+                          duration: 2600,
+                        })
+                      })
+                    }}
+                  >
+                    {t('btn.copy')}
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => setViewingDoc(null)}>
+                    {t('invite.collapse')}
+                  </Button>
+                </div>
+                <pre className="snippet" tabIndex={0}>
+                  {viewingDoc.text.length > 20_000
+                    ? `${viewingDoc.text.slice(0, 20_000)}\n… ${viewingDoc.text.length} bytes total`
+                    : viewingDoc.text}
+                </pre>
+              </div>
+            )}
           </section>
 
           <section className="panel" id="feed">

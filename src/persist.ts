@@ -1,18 +1,18 @@
 /**
  * SQLite persistence for remote-mode hubs (`--db <file>`), backed by the
  * Node built-in `node:sqlite` — the only way to keep the zero-dependency
- * invariant while surviving server restarts. Persists five things:
- * history ring, offline mailboxes, peer profiles (user info), groups, and
- * the task ledger.
+ * invariant while surviving server restarts. Persists six things: history
+ * ring, offline mailboxes, peer profiles (user info), groups, the task ledger,
+ * and the shared-document store.
  *
  * Write strategy: message inserts are buffered and flushed on a debounce
- * (plus an explicit flush on shutdown); mailboxes/profiles/groups/tasks are
- * re-snapshotted wholesale on every flush — at team scale these are tens of
- * rows, so correctness beats incremental bookkeeping.
+ * (plus an explicit flush on shutdown); mailboxes/profiles/groups/tasks/docs
+ * are re-snapshotted wholesale on every flush — at team scale these are tens
+ * of rows, so correctness beats incremental bookkeeping.
  */
 
 import { DatabaseSync } from 'node:sqlite'
-import type { BridgeMessage, MessageKind, PeerCard, TaskRecord } from './protocol.js'
+import { DOC_NAME_PATTERN, type BridgeMessage, type DocRecord, type MessageKind, type PeerCard, type TaskRecord } from './protocol.js'
 import type { GroupState, PeerProfile } from './hub.js'
 
 const KIND_NAMES: readonly string[] = ['chat', 'task', 'notice', 'ack']
@@ -69,6 +69,7 @@ export interface PersistedState {
   mailboxes: Record<string, BridgeMessage[]>
   groups: GroupState[]
   tasks: TaskRecord[]
+  docs: DocRecord[]
 }
 
 /** SQLite-backed state store. All methods are synchronous — the hub core is
@@ -102,6 +103,9 @@ export class SQLiteStateStore {
       CREATE TABLE IF NOT EXISTS tasks (
         id TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS docs (
+        name TEXT PRIMARY KEY, body TEXT NOT NULL, from_peer TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
     `)
     // Migrate pre-thread_id / pre-hop databases in place (additive, never
     // destructive). A column that already exists throws — the normal path on
@@ -134,7 +138,7 @@ export class SQLiteStateStore {
    *  snapshot tables half-replaced. Buffered history rows spliced before a
    *  rollback are lost from the buffer — callers treat a flush failure as
    *  fatal and restart from the last committed state. */
-  flush(snapshot: { mailboxes: Record<string, BridgeMessage[]>; profiles: PeerProfile[]; groups: GroupState[]; tasks: TaskRecord[] }): void {
+  flush(snapshot: { mailboxes: Record<string, BridgeMessage[]>; profiles: PeerProfile[]; groups: GroupState[]; tasks: TaskRecord[]; docs: DocRecord[] }): void {
     this.db.exec('BEGIN IMMEDIATE')
     try {
       this.flushInner(snapshot)
@@ -145,7 +149,7 @@ export class SQLiteStateStore {
     }
   }
 
-  private flushInner(snapshot: { mailboxes: Record<string, BridgeMessage[]>; profiles: PeerProfile[]; groups: GroupState[]; tasks: TaskRecord[] }): void {
+  private flushInner(snapshot: { mailboxes: Record<string, BridgeMessage[]>; profiles: PeerProfile[]; groups: GroupState[]; tasks: TaskRecord[]; docs: DocRecord[] }): void {
     const insert = this.db.prepare(
       'INSERT INTO messages (id, from_peer, to_peer, kind, content, ref, channel, thread_id, ts, hop, mseq, expires_at, priority) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     )
@@ -179,6 +183,13 @@ export class SQLiteStateStore {
     )
     for (const task of snapshot.tasks) {
       insertTask.run(task.id, JSON.stringify(task), task.updatedAt)
+    }
+    this.db.exec('DELETE FROM docs')
+    const insertDoc = this.db.prepare(
+      'INSERT INTO docs (name, body, from_peer, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    )
+    for (const doc of snapshot.docs) {
+      insertDoc.run(doc.name, doc.text, doc.from, doc.createdAt, doc.updatedAt)
     }
     // Keep the ring bounded on disk too (headroom for concurrent readers).
     const row = this.db.prepare('SELECT COUNT(*) AS n FROM messages').get() as { n: number | bigint }
@@ -242,7 +253,22 @@ export class SQLiteStateStore {
         // corrupted row: skip
       }
     }
-    return { profiles, messages, mailboxes, groups, tasks }
+    const docs: DocRecord[] = []
+    for (const row of this.db.prepare('SELECT * FROM docs').all() as Array<Record<string, unknown>>) {
+      // Restore through the same shape validation as putDoc: a row with a
+      // broken name or body would poison every bridge_docs listing.
+      if (typeof row.name !== 'string' || !DOC_NAME_PATTERN.test(row.name)) continue
+      if (typeof row.body !== 'string' || row.body === '') continue
+      docs.push({
+        name: row.name,
+        text: row.body,
+        size: Buffer.byteLength(row.body, 'utf8'),
+        from: typeof row.from_peer === 'string' && row.from_peer !== '' ? row.from_peer : 'hub',
+        createdAt: typeof row.created_at === 'number' ? row.created_at : Date.now(),
+        updatedAt: typeof row.updated_at === 'number' ? row.updated_at : Date.now(),
+      })
+    }
+    return { profiles, messages, mailboxes, groups, tasks, docs }
   }
 
   /** Final flush + close (hub shutdown). */

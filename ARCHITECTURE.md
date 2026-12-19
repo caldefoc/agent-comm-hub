@@ -52,14 +52,17 @@ opencode listening loop: bridge_wait() returns → rebuts → … (loop = live d
 "Listening" = the agent loops `bridge_wait` inside its turn. Without a loop,
 messages are not lost — they queue until the agent polls.
 
-## 4. Tools (39, symmetric on every side)
+## 4. Tools (45, symmetric on every side)
 
-Message + observability tools (22): `bridge_register` · `bridge_unregister` ·
+Message + observability tools (28): `bridge_register` · `bridge_unregister` ·
 `bridge_rename` · `bridge_chat` · `bridge_notice` · `bridge_task` ·
 `bridge_ack` · `bridge_wait` · `bridge_poll` · `bridge_commit` ·
 `bridge_nack` · `bridge_status` · `bridge_peers` · `bridge_history` ·
 `bridge_tasks` · `bridge_task_status` · `bridge_task_cancel` ·
-`bridge_task_input` · `bridge_announce` · `bridge_discover` ·
+`bridge_task_edit` · `bridge_task_delete` ·
+`bridge_task_input` · `bridge_docs` · `bridge_doc_get` ·
+`bridge_doc_put` · `bridge_doc_delete` ·
+`bridge_announce` · `bridge_discover` ·
 `bridge_metrics` · `bridge_events`
 
 Group tools (6): `bridge_group_create` · `bridge_group_send` ·
@@ -101,15 +104,15 @@ src/
 ├── protocol.ts     # message kinds, task/ack payloads, peer id rules
 ├── hub.ts          # AgentHub: registry, mailboxes, waiters, idle GC
 ├── mcp-server.ts   # SessionRegistry + hand-rolled streamable-http server
-├── hub-tools.ts    # the 39 bridge tools, auto-registration, liveness wiring
+├── hub-tools.ts    # the 45 bridge tools, auto-registration, liveness wiring
 ├── herdr-ctl.ts    # HerdrCtl: control-tool adapter over the herdr CLI
 ├── index.ts        # startHub() programmatic API + defaults
 └── cli.ts          # agent-comm-hub CLI
 agents/             # per-agent config templates + registry.json + SKILL.md
                     #   (install-all.ps1 is a deprecated shim over `setup`)
 admin/              # web console workspace (Vite + React + Tailwind + beui)
-test/               # the six committed suites: smoke (286) + setup (46) + ops (11)
-                    #   + herdr (35) + discover (33) + e2e (35) = 446 checks
+test/               # the six committed suites: smoke (326) + setup (46) + ops (11)
+                    #   + herdr (35) + discover (33) + e2e (35) = 486 checks
 ```
 
 ## 6. Installing & syncing to agents
@@ -153,12 +156,15 @@ They coexist: ports 18763 vs 18764.
 
 ## 9. Facts
 
-- Version 0.11.0, Node ≥ 22, MIT, npm name `agent-comm-hub` reserved.
-- Test suite 286/286 smoke + 46/46 setup + 11/11 ops + 35/35 herdr + 33/33 discovery + 35/35 e2e (446): registration/rename/unregister, routing, broadcast, ack routing,
+- Version 0.12.0, Node ≥ 22, MIT, npm name `agent-comm-hub` reserved.
+- Test suite 326/326 smoke + 46/46 setup + 11/11 ops + 35/35 herdr + 33/33 discovery + 35/35 e2e (486): registration/rename/unregister, routing, broadcast, ack routing,
   task ledger (delivery timestamps, terminal lock, timeouts incl. multi-day SLAs),
   a reply chain that survives a restart, filtered waits (`statuses` / `terminalOnly`),
   ack authorisation (assignee only), drop reconciliation that leaves a task open,
-  lease accounting and dead-letter bounds, the peer/group id namespace,
+  lease accounting and dead-letter bounds, task mutation (sender/manager edit,
+  terminal-only delete, manager cancel-any, queued-wake rewrite vs delivered
+  notice) and the shared-document store (caps, gates, wake attachment, restart),
+  the peer/group id namespace,
   `task_changed` pushes, connect-time auto-registration, shared identity, SSE
   liveness, idle GC, error paths, control-tool argv passthrough, permission
   gating, missing CLI, registry validation, PATH/PATHEXT probing, npm scoped

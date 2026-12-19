@@ -743,6 +743,7 @@ export function hubTools(hub: AgentHub, registry: SessionRegistry, options: HubT
           priority: priorityField(),
           ref: optStr('Optional: the task message id this one answers (makes it a re-delegation when the parent is a task; that chain is capped at 5 hops).'),
           expiresAt: int('Optional absolute epoch-ms deadline for DELIVERY (distinct from timeoutMs, which is the assignee\'s SLA after it arrives). A task still undelivered at that moment is dropped and counted as droppedExpired.'),
+          docs: { type: 'array', items: { type: 'string' }, description: 'Optional shared-document names (see bridge_docs / bridge_doc_get, max 8) the assignee is expected to read. Unknown names are refused AT SEND; the wake carries the names plus a read instruction.' },
         },
         ['to', 'prompt'],
       ),
@@ -752,6 +753,7 @@ export function hubTools(hub: AgentHub, registry: SessionRegistry, options: HubT
         ...(args.deliverable !== undefined ? { deliverable: String(args.deliverable) } : {}),
         ...(args.timeoutMs !== undefined ? { timeoutMs: Number(args.timeoutMs) } : {}),
         ...(args.threadId !== undefined ? { threadId: String(args.threadId) } : {}),
+        ...(Array.isArray(args.docs) && args.docs.length > 0 ? { docs: args.docs.map(String) } : {}),
         ...optPriority(args.priority),
       }, args.ref === undefined ? undefined : String(args.ref), args.expiresAt === undefined ? undefined : deadline(args.expiresAt)))),
     },
@@ -851,7 +853,7 @@ export function hubTools(hub: AgentHub, registry: SessionRegistry, options: HubT
     },
     {
       name: 'bridge_task_cancel',
-      description: 'Cancel a delegated task. Either side may do it: the sender stops work it no longer wants, an assignee reports it will not finish. The cancel is recorded on the ledger (`canceled`, terminal) and routed to the OTHER side so whoever did not press the button finds out. Cancelling an already-terminal task is an error, not a silent no-op.',
+      description: 'Cancel a delegated task. Either side may do it: the sender stops work it no longer wants, an assignee reports it will not finish. A hub MANAGER may cancel any task — it then stops the whole task like the sender would (every live assignee is told). The cancel is recorded on the ledger (`canceled`, terminal) and routed to the OTHER side so whoever did not press the button finds out. Cancelling an already-terminal task is an error, not a silent no-op.',
       inputSchema: schema(
         {
           ref: str('Task message id (the id returned by bridge_task).'),
@@ -859,7 +861,7 @@ export function hubTools(hub: AgentHub, registry: SessionRegistry, options: HubT
         },
         ['ref'],
       ),
-      handler: wrap(true, async (args, peer) => receipt(hub.cancelTask(peer, String(args.ref), args.reason === undefined ? undefined : String(args.reason)))),
+      handler: wrap(true, async (args, peer, sessionId) => receipt(hub.cancelTask(peer, String(args.ref), args.reason === undefined ? undefined : String(args.reason), { asManager: isManagerCaller(registry, sessionId, peer, options) }))),
     },
     {
       name: 'bridge_task_input',
@@ -872,6 +874,97 @@ export function hubTools(hub: AgentHub, registry: SessionRegistry, options: HubT
         ['ref', 'input'],
       ),
       handler: wrap(true, async (args, peer) => receipt(hub.taskInput(peer, String(args.ref), String(args.input)))),
+    },
+    {
+      name: 'bridge_task_edit',
+      description: 'Amend the work description of a LIVE task (pending/accepted/working/input-required): prompt, context, deliverable, priority. Open to the task\'s sender and to hub managers. A copy still queued in an assignee mailbox is rewritten in place (the agent reads the edited wake); an assignee already handed a copy gets a `from: "hub"` notice naming what changed. Terminal tasks are refused, and the ack timeline is never rewritten.',
+      inputSchema: schema(
+        {
+          ref: str('Task message id.'),
+          prompt: optStr('New prompt (full replacement text, not a diff).'),
+          context: optStr('New context text.'),
+          deliverable: optStr('New deliverable description.'),
+          priority: priorityField(),
+        },
+        ['ref'],
+      ),
+      handler: wrap(true, async (args, peer, sessionId) => ({
+        task: hub.editTask(peer, String(args.ref), {
+          ...(args.prompt !== undefined ? { prompt: String(args.prompt) } : {}),
+          ...(args.context !== undefined ? { context: String(args.context) } : {}),
+          ...(args.deliverable !== undefined ? { deliverable: String(args.deliverable) } : {}),
+          ...optPriority(args.priority),
+        }, { asManager: isManagerCaller(registry, sessionId, peer, options) }),
+      })),
+    },
+    {
+      name: 'bridge_task_delete',
+      description: 'Remove a FINISHED (terminal) task row from the ledger — housekeeping for stale done/failed/canceled/rejected/timeout entries. Open to the task\'s sender and to hub managers. A non-terminal task is refused: cancel it first (cancel notifies the assignees; delete alone would silently erase live work). Message history is untouched.',
+      inputSchema: schema(
+        {
+          ref: str('Task message id.'),
+        },
+        ['ref'],
+      ),
+      handler: wrap(true, async (args, peer, sessionId) => {
+        hub.deleteTask(peer, String(args.ref), { asManager: isManagerCaller(registry, sessionId, peer, options) })
+        return { ok: true, deleted: String(args.ref) }
+      }),
+    },
+    {
+      name: 'bridge_docs',
+      description: 'List the hub\'s SHARED DOCUMENTS (name, size, author, timestamps — no bodies). Every peer may read the list and fetch any document; only hub managers write or delete them. Tasks can attach documents by name (bridge_task `docs`), and such a wake names what to fetch here.',
+      inputSchema: schema({}),
+      handler: wrap(true, async () => ({ docs: hub.listDocs() })),
+    },
+    {
+      name: 'bridge_doc_get',
+      description: 'Read one shared document (full text) by exact name. Every peer may read; names come from bridge_docs or from a task\'s attached docs.',
+      inputSchema: schema(
+        {
+          name: str('Document name, exactly as listed by bridge_docs.'),
+        },
+        ['name'],
+      ),
+      handler: wrap(true, async (args) => {
+        const name = String(args.name)
+        const doc = hub.getDoc(name)
+        if (doc === undefined) {
+          const known = hub.listDocs().slice(0, 10).map(d => d.name)
+          throw new Error(`unknown document: ${name}${known.length > 0 ? ` (available: ${known.join(', ')}${hub.listDocs().length > 10 ? ', …' : ''})` : ' (the store is empty)'}`)
+        }
+        return { doc }
+      }),
+    },
+    {
+      name: 'bridge_doc_put',
+      description: 'Write (or overwrite) a shared document. REQUIRES hub manager rights. Plain text only: no control characters, ≤256 KB, name 1-64 chars of letters/digits/spaces/._- (e.g. "spec-v2.md"). Peers read it with bridge_doc_get; tasks attach it with bridge_task {docs}.',
+      inputSchema: schema(
+        {
+          name: str('Document name (e.g. release-notes.md). Overwrites the document of the same name.'),
+          text: str('Full document text (markdown is fine). Max 256 KB.'),
+        },
+        ['name', 'text'],
+      ),
+      handler: wrap(true, async (args, peer, sessionId) => {
+        requireManager(peer, 'writing shared documents', sessionId)
+        const doc = hub.putDoc(peer, String(args.name), String(args.text))
+        return { ok: true, doc: { name: doc.name, size: doc.size, from: doc.from, createdAt: doc.createdAt, updatedAt: doc.updatedAt } }
+      }),
+    },
+    {
+      name: 'bridge_doc_delete',
+      description: 'Delete a shared document by name. REQUIRES hub manager rights. Idempotent: deleting an absent name reports existed:false. Tasks that referenced it keep the name in their ledger row; reads then fail.',
+      inputSchema: schema(
+        {
+          name: str('Document name to delete.'),
+        },
+        ['name'],
+      ),
+      handler: wrap(true, async (args, peer, sessionId) => {
+        requireManager(peer, 'deleting shared documents', sessionId)
+        return { ok: true, name: String(args.name), existed: hub.deleteDoc(String(args.name)) }
+      }),
     },
     {
       name: 'bridge_announce',

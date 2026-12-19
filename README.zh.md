@@ -168,7 +168,11 @@ agent-comm-hub service uninstall
 | `bridge_register(peerId)` | 认领/改名身份（连接即自动注册，此项可选用于可读 id） |
 | `bridge_unregister()` | 离开 hub（移除 peer、队列与绑定；之后保持离线直到显式注册） |
 | `bridge_chat(to, message)` | 发消息；`to: "all"` 广播 |
-| `bridge_task(to, prompt, context?, deliverable?)` | 派结构化任务 |
+| `bridge_task(to, prompt, context?, deliverable?, priority?, docs?)` | 派结构化任务；`priority`（0/1/2，缺省 0）决定收件信箱顺序与溢出丢弃；`docs` 按名附加共享文档（每任务最多 8 份），唤醒正文自动带上 `Read docs (bridge_doc_get): …` 行 |
+| `bridge_task_edit(ref, …)` / `bridge_task_cancel(ref)` | 任务发起者或**管理端**可编辑未终态任务的 prompt/context/deliverable/priority、取消任意任务；排队中的唤醒就地改写，已收到的执行者收 `from: "hub"` 通知 |
+| `bridge_task_delete(ref)` | 删除已终态任务的台账行（消息历史保留为对话记录） |
+| `bridge_docs()` / `bridge_doc_get(name)` | 共享文档：列出（不含正文）/ 读取，**所有 peer 可读** |
+| `bridge_doc_put(name, text)` / `bridge_doc_delete(name)` | 共享文档写入/删除，仅**管理端**；上限 100 份、每份 256 KB 纯文本 |
 | `bridge_ack(ref, status, note?, progress?, artifacts?)` | 回执（accepted/working/input-required/rejected/done/failed），自动回到原发送者并记入账本；`artifacts` 放产出物。只有该任务的 assignee 能改账本 |
 | `bridge_wait(from?, ref?, threadId?, timeoutMs?, ack?, maxMessages?, statuses?, terminalOnly?)` | 长轮询收下一条消息（默认 30s；循环=实时监听）。`ref` 匹配该任务的 ack 或 assignee 用 chat 回传的结果；`statuses`/`terminalOnly` 收窄到终态 ack |
 | `bridge_poll(from?)` | 非阻塞取走所有排队消息 |
@@ -276,7 +280,7 @@ const hub = startHub({ port: 18764 }, console) // 返回 { hub, registry, server
 ```bash
 pnpm install
 pnpm typecheck        # tsc --noEmit（strict）
-pnpm test             # 测试套件（446 项：286 冒烟 + 46 安装器 + 11 运维 + 35 herdr + 33 发现 + 35 e2e）
+pnpm test             # 测试套件（486 项：326 冒烟 + 46 安装器 + 11 运维 + 35 herdr + 33 发现 + 35 e2e）
 npm run build:admin   # admin/ 工作区（用 npm）→ 单文件 assets/admin.html
 pnpm run build        # esbuild → lib/{cli,index,setup}.js（零依赖）
 pnpm pack             # 构建 + npm pack（发布产物）

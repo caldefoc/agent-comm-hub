@@ -12,6 +12,7 @@ import {
   a2aState,
   ackToTaskStatus,
   decodeContent,
+  DOC_NAME_PATTERN,
   encodeContent,
   HUB_PEER,
   KINDS,
@@ -25,6 +26,8 @@ import {
   type AckStatus,
   type AssigneeState,
   type BridgeMessage,
+  type DocRecord,
+  type DocSummary,
   type MessageKind,
   type PeerCard,
   type TaskAckEvent,
@@ -205,6 +208,20 @@ const MAX_TASK_ACKS = 200
 /** Cap for a task's flat artifact list. Results are read as a tail ("what came
  *  back"), so the newest entries are the ones worth keeping. */
 const MAX_TASK_ARTIFACTS = 50
+
+/** Cap for the shared-document store. Writers are managers, but a bounded map
+ *  still matters: an error on a full store beats silent eviction — deleting a
+ *  doc some task references is an operator act, not garbage collection. */
+const MAX_DOCS = 100
+
+/** Largest single shared document, in bytes. The store is for txt/md material;
+ *  the cap plus the control-char gate make an accidental binary an error
+ *  instead of a state-file incident. */
+const MAX_DOC_BYTES = 256 * 1024
+
+/** How many documents one task may attach. The wake lists them inline, so this
+ *  keeps the read-instruction line readable. */
+const MAX_TASK_DOCS = 8
 
 /** Largest delay `setTimeout` honors: the delay is a signed 32-bit int, and a
  * bigger value overflows to a ~1 ms timer (Node fires it immediately and only
@@ -390,6 +407,8 @@ export class AgentHub {
   private readonly groups = new Map<string, GroupState>()
   /** Task ledger: task message id → record (status + ack timeline). */
   private readonly taskLedger = new Map<string, TaskRecord>()
+  /** Shared-document store: doc name → record. Managers write, every peer reads. */
+  private readonly docs = new Map<string, DocRecord>()
   /** SLA timers keyed by task id (cleared when the task turns terminal). */
   private readonly taskTimers = new Map<string, NodeJS.Timeout>()
   private readonly gcTimer: NodeJS.Timeout | undefined
@@ -1121,11 +1140,22 @@ export class AgentHub {
    * hand-off loop unobservable. */
   sendTask(from: string, to: string, task: TaskContent, ref?: string, expiresAt?: number): BridgeMessage {
     const threadId = task.threadId
+    let wake: TaskContent = task
+    if (task.docs !== undefined && task.docs.length > 0) {
+      if (task.docs.length > MAX_TASK_DOCS) {
+        throw new Error(`a task can attach at most ${MAX_TASK_DOCS} documents (got ${task.docs.length})`)
+      }
+      const unknown = this.unknownDocs(task.docs)
+      if (unknown.length > 0) throw new Error(`unknown docs: ${unknown.join(', ')} (bridge_docs lists what exists)`)
+      // The wake carries the names AND an explicit read line: adapters that only
+      // print the prompt still tell the agent to fetch the documents.
+      wake = { ...task, prompt: `${task.prompt}\n\nRead docs (bridge_doc_get): ${task.docs.join(', ')}` }
+    }
     // The ledger row must exist BEFORE delivery: deliver() books the first
     // delivery time on the assignee row and silently gives up when the task
     // is not in the ledger yet. With route()'s deliver-then-record order
     // every task that reached a waiter (or a mailbox) lost its deliveredMs.
-    const message = this.compose(from, to, 'task', JSON.stringify(task), ref, threadId, expiresAt, false, task.priority)
+    const message = this.compose(from, to, 'task', JSON.stringify(wake), ref, threadId, expiresAt, false, task.priority)
     this.recordTask(message, task)
     this.dispatch(message)
     return message
@@ -1190,19 +1220,24 @@ export class AgentHub {
    *  recorded on the ledger and routed to the OTHER side, so whoever did not
    *  press the button finds out. Cancelling an already-terminal task is an error
    *  rather than a silent no-op: the caller asked for something that did not
-   *  happen. */
-  cancelTask(from: string, ref: string, reason?: string): BridgeMessage {
+   *  happen.
+   *
+   *  `asManager` grants the hub-manager bypass: a manager (admin console, overseer)
+   *  stops a task it neither sent nor owns, running the SENDER path (every live
+   *  assignee is cancelled and told) under its own identity — the tool layer has
+   *  already verified the manager right, and `from` stays server-derived. */
+  cancelTask(from: string, ref: string, reason?: string, opts?: { asManager?: boolean }): BridgeMessage {
     const record = this.taskLedger.get(ref)
     if (record === undefined) throw new Error(`cannot cancel unknown task: ${ref}`)
     const isSender = from === record.from
-    if (!isSender && !record.assignees.some(a => a.peerId === from)) {
+    if (!isSender && !record.assignees.some(a => a.peerId === from) && !(opts?.asManager ?? false)) {
       throw new Error(`only the sender or an assignee can cancel task ${ref}`)
     }
     if (TERMINAL_TASK_STATUSES.includes(record.status)) {
       throw new Error(`task ${ref} is already ${record.status}`)
     }
     const ack: { status: AckStatus; note?: string } = { status: 'canceled', ...(reason !== undefined ? { note: reason } : {}) }
-    if (!isSender) {
+    if (!isSender && !(opts?.asManager ?? false)) {
       // An assignee cancelling is an ordinary ack: it is recorded on that
       // assignee's row and routed back to the sender.
       return this.sendAck(from, ref, ack)
@@ -1268,6 +1303,97 @@ export class AgentHub {
     return last
   }
 
+  /** Amend the work description of a LIVE task. Open to the task's sender and —
+   *  with the tool layer having verified manager rights — to a hub manager.
+   *  Terminal tasks are refused (the record of finished work stays exactly as it
+   *  ended; delete-and-replace is the redo path).
+   *
+   *  What assignees experience:
+   *  - a queued copy still nobody has picked up is rewritten IN PLACE (content and
+   *    priority), re-sorted, so the wake that finally lands is the edited task;
+   *  - a copy already handed over gets a `from: "hub"` notice naming what changed.
+   *    Hub notices bypass every wait filter, so an agent tracking the ref cannot
+   *    miss it. A leased-but-uncommitted copy counts as handed over (at-least-once
+   *    on content, never zero).
+   *
+   *  Deliberately NOT done: no ack-timeline events (the audit trail stays
+   *  ack-authoritative) and no `task_changed` SSE push (it means "this task
+   *  MOVED", and an edit moves no status). */
+  editTask(
+    from: string,
+    ref: string,
+    patch: { prompt?: string; context?: string; deliverable?: string; priority?: 0 | 1 | 2 },
+    opts?: { asManager?: boolean },
+  ): TaskRecord {
+    const record = this.taskLedger.get(ref)
+    if (record === undefined) throw new Error(`cannot edit unknown task: ${ref}`)
+    if (from !== record.from && !(opts?.asManager ?? false)) {
+      throw new Error(`only the sender or a manager can edit task ${ref}`)
+    }
+    if (TERMINAL_TASK_STATUSES.includes(record.status)) {
+      throw new Error(`task ${ref} is already ${record.status} — a finished task cannot be edited`)
+    }
+    const changed: string[] = []
+    if (patch.prompt !== undefined && patch.prompt !== record.prompt) { record.prompt = patch.prompt; changed.push('prompt') }
+    if (patch.context !== undefined && patch.context !== record.context) { record.context = patch.context; changed.push('context') }
+    if (patch.deliverable !== undefined && patch.deliverable !== record.deliverable) { record.deliverable = patch.deliverable; changed.push('deliverable') }
+    if (patch.priority !== undefined && patch.priority !== record.priority) { record.priority = patch.priority; changed.push('priority') }
+    if (changed.length === 0) throw new Error(`nothing to edit on task ${ref} (no field differs)`)
+    record.updatedAt = Date.now()
+    // Rebuild the wake body from the record: the ledger IS the truth an
+    // not-yet-notified assignee is about to read.
+    const wake: TaskContent = {
+      prompt: record.docs !== undefined && record.docs.length > 0
+        ? `${record.prompt}\n\nRead docs (bridge_doc_get): ${record.docs.join(', ')}`
+        : record.prompt,
+      ...(record.context !== undefined ? { context: record.context } : {}),
+      ...(record.deliverable !== undefined ? { deliverable: record.deliverable } : {}),
+      ...(record.timeoutMs !== undefined ? { timeoutMs: record.timeoutMs } : {}),
+      ...(record.threadId !== undefined ? { threadId: record.threadId } : {}),
+      ...(record.priority !== undefined ? { priority: record.priority } : {}),
+      ...(record.docs !== undefined && record.docs.length > 0 ? { docs: [...record.docs] } : {}),
+    }
+    const wakeJson = JSON.stringify(wake)
+    for (const assignee of record.assignees) {
+      if (TERMINAL_TASK_STATUSES.includes(assignee.status)) continue
+      const queue = this.queues.get(assignee.peerId)
+      const index = queue?.findIndex(m => m.id === ref) ?? -1
+      if (queue !== undefined && index >= 0) {
+        const message = queue[index]
+        queue.splice(index, 1)
+        message.content = wakeJson
+        if (record.priority !== undefined) message.priority = record.priority
+        insertByPriority(queue, [message])
+        continue
+      }
+      // Not queued = handed over or gone. Best effort, same policy as the drop
+      // notices: a recipient the hub can no longer reach has nobody to warn.
+      if (!this.lastSeen.has(assignee.peerId) && !this.parkedAt.has(assignee.peerId) && !this.queues.has(assignee.peerId)) continue
+      this.route(HUB_PEER, assignee.peerId, 'notice', encodeContent({
+        message: `task ${ref} edited by ${from}: ${changed.join(', ')} — prompt is now «${record.prompt}»${record.priority !== undefined ? ` (priority ${record.priority})` : ''}`,
+        level: 'info',
+      }), ref, record.threadId, undefined, true)
+    }
+    return this.taskOf(ref)!
+  }
+
+  /** Remove a FINISHED task row from the ledger (housekeeping). Open to the
+   *  sender and to a manager; NON-terminal rows are refused — stopping live work
+   *  is `cancelTask`'s job, and its assignee notifications must precede the
+   *  row's disappearance. Message history is untouched: the ledger row is the
+   *  tracking state, the ring is the record. */
+  deleteTask(from: string, ref: string, opts?: { asManager?: boolean }): void {
+    const record = this.taskLedger.get(ref)
+    if (record === undefined) throw new Error(`cannot delete unknown task: ${ref}`)
+    if (from !== record.from && !(opts?.asManager ?? false)) {
+      throw new Error(`only the sender or a manager can delete task ${ref}`)
+    }
+    if (!TERMINAL_TASK_STATUSES.includes(record.status)) {
+      throw new Error(`task ${ref} is still ${record.status} — cancel it before deleting`)
+    }
+    this.taskLedger.delete(ref)
+  }
+
   /** Every peer a fan-out can reach: the live registry **plus** parked peers.
    *
    *  Parked peers keep their mailbox and stay addressable (that is the point of
@@ -1308,6 +1434,8 @@ export class AgentHub {
       assignees,
       ...(timeoutMs !== undefined ? { timeoutMs, deadlineAt: now + timeoutMs } : {}),
       ...(message.threadId !== undefined ? { threadId: message.threadId } : {}),
+      ...(task.docs !== undefined && task.docs.length > 0 ? { docs: [...task.docs] } : {}),
+      ...(task.priority !== undefined ? { priority: task.priority } : {}),
       createdAt: now,
       updatedAt: now,
     }
@@ -1529,6 +1657,94 @@ export class AgentHub {
     return [...this.taskLedger.values()].map(record => this.taskOf(record.id)!).filter(Boolean)
   }
 
+  /** Write (or overwrite) one shared document. Authorization (manager rights) is
+   *  a TOOL-layer concern, like every other identity rule; this method only owns
+   *  the store's integrity gates: name shape, text-only content, bounded size. */
+  putDoc(from: string, name: string, text: string): DocRecord {
+    if (!DOC_NAME_PATTERN.test(name)) {
+      throw new Error(`invalid doc name: ${name || '(empty)'} (expected letters/digits/spaces/._- , 1-64 chars)`)
+    }
+    if (typeof text !== 'string' || text === '') throw new Error('document text must not be empty')
+    if (/\s$/.test(name)) throw new Error(`document name must not end with whitespace: ${name}`)
+    // Text-only gate: NUL and the non-whitespace control range. A file with
+    // these is a binary wearing a .md extension, and the store is not for those.
+    if (/[\x00-\x08\x0B\x0C\x0E-\x1F]/.test(text)) {
+      throw new Error('document text contains control characters — the store is for plain text (txt/md) only')
+    }
+    const size = Buffer.byteLength(text, 'utf8')
+    if (size > MAX_DOC_BYTES) {
+      throw new Error(`document '${name}' is ${size} bytes — the limit is ${MAX_DOC_BYTES} (shorten it or split it)`)
+    }
+    const existing = this.docs.get(name)
+    if (existing === undefined && this.docs.size >= MAX_DOCS) {
+      throw new Error(`the document store is full (${MAX_DOCS} docs) — delete one with bridge_doc_delete first`)
+    }
+    const now = Date.now()
+    const record: DocRecord = {
+      name,
+      text,
+      size,
+      from,
+      ...(existing !== undefined ? { createdAt: existing.createdAt } : { createdAt: now }),
+      updatedAt: now,
+    }
+    this.docs.set(name, record)
+    return record
+  }
+
+  getDoc(name: string): DocRecord | undefined {
+    return this.docs.get(name)
+  }
+
+  /** Listing view: every doc except its body (bodies are fetched by name). */
+  listDocs(): DocSummary[] {
+    return [...this.docs.values()]
+      .map(d => ({ name: d.name, size: d.size, from: d.from, createdAt: d.createdAt, updatedAt: d.updatedAt }))
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+
+  deleteDoc(name: string): boolean {
+    return this.docs.delete(name)
+  }
+
+  /** Names the docs of `task` that do not exist in the store (empty = all fine). */
+  private unknownDocs(docs: readonly string[]): string[] {
+    return docs.filter(name => !this.docs.has(name))
+  }
+
+  /** Snapshot of every document (persistence). Bodies included: the whole point
+   *  of the store is surviving a restart. */
+  exportDocs(): DocRecord[] {
+    return [...this.docs.values()]
+  }
+
+  /** Restore documents at boot. A state file is external input, so a row with a
+   *  malformed name, non-text body, or oversized content is skipped (never
+   *  trusted), same policy as the other importers. */
+  importDocs(rows: unknown): number {
+    if (!Array.isArray(rows)) return 0
+    let count = 0
+    for (const raw of rows) {
+      if (typeof raw !== 'object' || raw === null) continue
+      const d = raw as Record<string, unknown>
+      if (typeof d.name !== 'string' || !DOC_NAME_PATTERN.test(d.name)) continue
+      if (typeof d.text !== 'string' || d.text === '') continue
+      if (/[\x00-\x08\x0B\x0C\x0E-\x1F]/.test(d.text)) continue
+      if (Buffer.byteLength(d.text, 'utf8') > MAX_DOC_BYTES) continue
+      const from = this.importAckRef(d.from) ?? 'hub'
+      this.docs.set(d.name, {
+        name: d.name,
+        text: d.text,
+        size: Buffer.byteLength(d.text, 'utf8'),
+        from,
+        createdAt: typeof d.createdAt === 'number' ? d.createdAt : Date.now(),
+        updatedAt: typeof d.updatedAt === 'number' ? d.updatedAt : Date.now(),
+      })
+      count++
+    }
+    return count
+  }
+
   /** Accept a peer id read from a persisted snapshot, or `undefined` when the
    *  row that carries it is unusable. A state file is external input and the
    *  ledger is an AUTHORIZATION source (ack rights, `bridge_task_status`,
@@ -1641,6 +1857,12 @@ export class AgentHub {
         : unattributable
           ? []
           : [{ peerId: t.to, status: t.status as TaskStatus, acks: [] }]
+      // Attached doc names survive only if they are still well-shaped; the docs
+      // themselves may legitimately have been deleted since (a read then just
+      // errors for the agent, which is honest).
+      const storedDocs = Array.isArray(t.docs)
+        ? t.docs.filter((d): d is string => typeof d === 'string' && DOC_NAME_PATTERN.test(d))
+        : []
       const record: TaskRecord = {
         id: t.id,
         from,
@@ -1654,6 +1876,8 @@ export class AgentHub {
         ...(typeof t.timeoutMs === 'number' ? { timeoutMs: t.timeoutMs } : {}),
         ...(typeof t.deadlineAt === 'number' ? { deadlineAt: t.deadlineAt } : {}),
         ...(typeof t.threadId === 'string' ? { threadId: t.threadId } : {}),
+        ...(t.priority === 0 || t.priority === 1 || t.priority === 2 ? { priority: t.priority } : {}),
+        ...(storedDocs.length > 0 ? { docs: storedDocs } : {}),
         createdAt: typeof t.createdAt === 'number' ? t.createdAt : Date.now(),
         updatedAt: typeof t.updatedAt === 'number' ? t.updatedAt : Date.now(),
       }

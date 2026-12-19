@@ -328,6 +328,77 @@
 .cell-mono { font-family: var(--font-mono); font-size: var(--fs-12); }
 .cell-actions { display: flex; gap: 4px; justify-content: flex-end; }
 
+/* Wave-4: task edit form, shared-document controls. */
+.edit-form {
+  padding: 10px var(--space-3);
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-2);
+  display: grid;
+  gap: 6px;
+}
+.edit-form .form-row {
+  padding: 0;
+  border-bottom: 0;
+  background: transparent;
+}
+.form-textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 44px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--n-0);
+  color: var(--text-dim);
+  font: 400 var(--fs-12)/1.5 var(--font-mono);
+}
+.form-textarea:focus { outline: 1px solid var(--brand); }
+.doc-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 0 var(--space-3) 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-2);
+}
+.doc-chip {
+  font: 500 var(--fs-11)/1 var(--font-mono);
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--n-0);
+  color: var(--text-faint);
+  cursor: pointer;
+}
+.doc-chip.on {
+  border-color: var(--brand);
+  color: var(--brand);
+  background: var(--brand-wash);
+}
+.btn-file {
+  font: 500 var(--fs-11)/1 var(--font-mono);
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  color: var(--text-dim);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.btn-file:hover { border-color: var(--brand); color: var(--brand); }
+.docs-form {
+  padding: 10px var(--space-3);
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-2);
+  display: grid;
+  gap: 6px;
+}
+.docs-form .form-row {
+  padding: 0;
+  border-bottom: 0;
+  background: transparent;
+}
+.doc-view .snippet { max-height: 320px; white-space: pre-wrap; }
+
 /* Tailwind v3 (this project) has no `(--custom-property)` shorthand — only v4
    does. Two beui registry files use it, so the two utilities are mapped here
    instead of forking those files. Upgrading to Tailwind v4 removes the need. */
