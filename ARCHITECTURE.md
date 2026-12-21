@@ -111,8 +111,8 @@ src/
 agents/             # per-agent config templates + registry.json + SKILL.md
                     #   (install-all.ps1 is a deprecated shim over `setup`)
 admin/              # web console workspace (Vite + React + Tailwind + beui)
-test/               # the six committed suites: smoke (350) + setup (46) + ops (11)
-                    #   + herdr (35) + discover (33) + e2e (35) = 510 checks
+test/               # the six committed suites: smoke (354) + setup (46) + ops (11)
+                    #   + herdr (35) + discover (33) + e2e (36) = 515 checks
 ```
 
 ## 6. Installing & syncing to agents
@@ -142,6 +142,11 @@ test/               # the six committed suites: smoke (350) + setup (46) + ops (
 - **Identity is server-injected**: `from` cannot be forged; duplicates are
   rejected; explicit rename is one call.
 - **Offline-tolerant**: messages queue; nothing is lost while an agent sleeps.
+- **Doc mutations are journalled**: every accepted `putDoc`/`deleteDoc` fires
+  an `onDocMutation` callback; the wiring logs one info line naming actor and
+  document (a restricted put carries the allowlist count only, never names)
+  and marks the SQLite store dirty, so even a lone doc write is durable
+  before its ack.
 - **Agent support is data, not code**: `agents/registry.json` declares every
   agent (config template + merge strategy + skill path + platform filter);
   the discovery engine only probes existence and reads directory names —
@@ -156,8 +161,8 @@ They coexist: ports 18763 vs 18764.
 
 ## 9. Facts
 
-- Version 0.13.0, Node ≥ 22, MIT, npm name `agent-comm-hub` reserved.
-- Test suite 350/350 smoke + 46/46 setup + 11/11 ops + 35/35 herdr + 33/33 discovery + 35/35 e2e (510): registration/rename/unregister (incl. the empty-`bridge_register` whoami no-op), routing, broadcast, ack routing,
+- Version 0.14.0, Node ≥ 22, MIT, npm name `agent-comm-hub` reserved.
+- Test suite 354/354 smoke + 46/46 setup + 11/11 ops + 35/35 herdr + 33/33 discovery + 36/36 e2e (515): registration/rename/unregister (incl. the empty-`bridge_register` whoami no-op), routing, broadcast, ack routing,
   task ledger (delivery timestamps, terminal lock, timeouts incl. multi-day SLAs),
   a reply chain that survives a restart, filtered waits (`statuses` / `terminalOnly`),
   ack authorisation (assignee only), drop reconciliation that leaves a task open,
@@ -165,7 +170,8 @@ They coexist: ports 18763 vs 18764.
   terminal-only delete, manager cancel-any, queued-wake rewrite vs delivered
   notice) and the shared-document store (caps, gates, per-doc `visibleTo`
   allowlists with invisible denials for non-viewers, wake attachment incl.
-  assignee-coverage refusal, restart incl. the ACL),
+  assignee-coverage refusal, restart incl. the ACL, and the doc-mutation
+  journal lines),
   the peer/group id namespace,
   `task_changed` pushes, connect-time auto-registration, shared identity, SSE
   liveness, idle GC, error paths, control-tool argv passthrough, permission

@@ -966,7 +966,7 @@ export function hubTools(hub: AgentHub, registry: SessionRegistry, options: HubT
       ),
       handler: wrap(true, async (args, peer, sessionId) => {
         requireManager(peer, 'deleting shared documents', sessionId)
-        return { ok: true, name: String(args.name), existed: hub.deleteDoc(String(args.name)) }
+        return { ok: true, name: String(args.name), existed: hub.deleteDoc(peer, String(args.name)) }
       }),
     },
     {

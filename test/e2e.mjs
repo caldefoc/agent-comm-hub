@@ -7,8 +7,8 @@
  *   reaches passive listeners before any poll) → heartbeat → task/ack →
  *   broadcast → groups → SQLite persistence across a real process restart →
  *   open manual leases / input-required tasks / priority order across a real
- *   process restart → remote-auth mode (token identity, 401s, healthz stays
- *   open).
+ *   process restart → a lone doc put across a hard kill → remote-auth mode
+ *   (token identity, 401s, healthz stays open).
  *
  * Run after `pnpm run build`:
  *   node test/e2e.mjs
@@ -435,6 +435,38 @@ try {
     check('a restored message keeps its priority field', restoredHigh?.priority === 2, `restored=${JSON.stringify(restoredHigh)}`)
   } finally {
     stopProc(hubE.child)
+  }
+  // ========== Scenario F: a LONE doc put across a hard kill (J5) ==========
+  // A doc mutation is its own persistence trigger: the put is the ONLY thing
+  // that dirties the store, and the process dies immediately — no debounce
+  // wait, no other activity. On Windows child.kill() is an unconditional
+  // TerminateProcess, so this strictly proves the synchronous flush; on POSIX
+  // the SIGTERM shutdown hook may also save it — either way the doc must come
+  // back, and before J5 a crash between the put and an unrelated flush lost it.
+  console.log('== E2E F: a lone doc put survives a hard kill (SQLite) ==')
+  const loneDb = join(tmp, 'lone-doc.db')
+  const PORT_F = 19036
+  const PORT_F2 = 19037
+  let hubF = await startHubProc(PORT_F, ['--db', loneDb])
+  try {
+    const baseF = `http://127.0.0.1:${PORT_F}/mcp`
+    const mgr = makeClient('agent-hub-cli', baseF) // default manager
+    await mgr.init()
+    // Registration already flushed the (empty) store once; this put must be the
+    // LAST mutation before the kill, and the only event that can persist it.
+    await mgr.call('bridge_doc_put', { name: 'lone.md', text: 'only mutation before the kill' })
+    stopProc(hubF.child) // deliberately NO wait: nothing else may dirty the store
+    await new Promise(r => setTimeout(r, 500))
+
+    console.log('== E2E F2: restart with the same --db ==')
+    hubF = await startHubProc(PORT_F2, ['--db', loneDb])
+    const baseF2 = `http://127.0.0.1:${PORT_F2}/mcp`
+    const mgr2 = makeClient('agent-hub-cli', baseF2)
+    await mgr2.init()
+    const restored = await mgr2.call('bridge_doc_get', { name: 'lone.md' })
+    check('a lone doc put survives a hard kill (no other dirty event)', restored.doc?.text === 'only mutation before the kill', JSON.stringify(restored).slice(0, 200))
+  } finally {
+    stopProc(hubF.child)
   }
 } finally {
   // Windows can keep SQLite handles of a killed child open past maxRetries;

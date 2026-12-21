@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.14.0 (2026-12-21)
+
+- **Doc-mutation journaling.** Every accepted `bridge_doc_put` /
+  `bridge_doc_delete` writes one hub journal line naming the actor and the
+  document: `doc put: brief.md by overseer`, `doc delete: brief.md by
+  overseer`. A restricted put appends the allowlist COUNT only —
+  `(restricted: 2 principals)` — never principal names; an idempotent delete of
+  an absent doc is still journalled, marked `(absent — no-op)`. Boot restores
+  deliberately stay silent. The event rides a new optional `AgentHub` callback
+  (`onDocMutation`), so any future non-tool writer is covered too. Doc names and
+  actor ids are now visible to journal readers (operator-level on the VPS) —
+  the accepted trade for having an audit trail at all.
+- **Durability side-fix (J5).** Doc mutations now mark the SQLite store dirty
+  and flush synchronously before the tool ack — previously a lone doc write
+  rode along on the next flush caused by unrelated activity, so a crash in
+  between lost it.
+- Tool count stays 45; no tool-schema, admin-console, or wake-contract changes.
+
 ## 0.13.0 (2026-12-21)
 
 - **Per-document visibility (`visibleTo`).** A shared document can now name the

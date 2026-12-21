@@ -28,7 +28,7 @@ Key facts:
   other. Same-name connections share one peer id (N:1) and one mailbox.
 - **Offline-tolerant**: messages queue per peer (max 200, oldest dropped) and
   are delivered on the next `bridge_wait`/`bridge_poll`.
-- Version `0.13.0`, Node ≥ 22, MIT license, npm name `agent-comm-hub`, package
+- Version `0.14.0`, Node ≥ 22, MIT license, npm name `agent-comm-hub`, package
   manager is **pnpm** (single-package repo; `pnpm-workspace.yaml` only carries
   the pnpm 10 `allowBuilds` approval for esbuild). The one exception is the
   `admin/` web-console workspace, which uses **npm** (its own
@@ -171,7 +171,13 @@ scripts/            # release-notes.mjs (drafts GitHub release notes from CHANGE
   DELEGATION any doc that is unknown OR not readable by EVERY assignee (the
   refusal text is the unknown-docs text either way) and appends a
   `Read docs (bridge_doc_get): …` line to the delivered wake prompt — the
-  ledger keeps the original prompt.
+  ledger keeps the original prompt. Every ACCEPTED doc mutation fires
+  `onDocMutation`, which the wiring journals as one info line —
+  `doc put: <name> by <actor>` / `doc delete: <name> by <actor>` — a
+  restricted put appending `(restricted: N principals)` (count only, never
+  names), an absent delete marked `(absent — no-op)`; a boot restore stays
+  silent, and each mutation marks the SQLite store dirty and flushes
+  synchronously, so even a lone doc write is durable before its ack.
 - **Peer ids and group ids share one `to` namespace, mutually exclusive.** A
   group is resolved before a peer, so a group wearing a peer's id would turn
   every unicast to that peer into a fan-out (and every task into a group task).
@@ -198,8 +204,8 @@ pnpm install          # install dev deps (typescript, esbuild, @types/node only)
 pnpm typecheck        # tsc --noEmit (strict, ES2023, no emit)
 pnpm test             # build + build:test (esbuild), then node test/smoke.mjs
                       #   + test/setup.mjs + test/ops.mjs + test/herdr.mjs
-                      #   + test/discover.mjs + test/e2e.mjs → 510 checks
-                      #   (350+46+11+35+33+35)
+                      #   + test/discover.mjs + test/e2e.mjs → 515 checks
+                      #   (354+46+11+35+33+36)
 npm run build:admin   # admin/ (npm, not pnpm) → the single-file assets/admin.html
 pnpm run build        # esbuild → lib/{cli,index,setup}.js (zero-dependency bundle)
 pnpm pack             # build + npm pack (publishing artifact)
@@ -216,12 +222,12 @@ pnpm pack             # build + npm pack (publishing artifact)
   an **ubuntu / windows / macos matrix**, `pnpm install --frozen-lockfile` →
   `typecheck` → `test` → `pack` → upload the tarball as an artifact.
 - After any edit, run at least `pnpm typecheck` and the affected suite; before
-  merging, the full `pnpm test` must stay green (verified: 350/350 + 46/46 +
-  11/11 + 35/35 + 33/33 + 35/35 on Node 24 / Windows).
+  merging, the full `pnpm test` must stay green (verified: 354/354 + 46/46 +
+  11/11 + 35/35 + 33/33 + 36/36 on Node 24 / Windows).
 
 ## Testing
 
-- `test/smoke.mjs` (350 checks): three simulated agents over real MCP sessions
+- `test/smoke.mjs` (354 checks): three simulated agents over real MCP sessions
   against a live `startHub()` — registration, duplicate rejection, rename,
   chat routing, sender-filtered waits, task+ack routing back to the original
   sender, task delivery bookkeeping (`deliveredMs` for both the waiter handoff
@@ -272,7 +278,9 @@ pnpm pack             # build + npm pack (publishing artifact)
   `visibleTo` allowlists — invisible rows and byte-identical denials for
   non-viewers, principal validation and the 32 cap, upsert preservation and
   explicit clearing, live group-revoke, delegation coverage refusal, docs and
-  ACLs surviving a SQLite restart).
+  ACLs surviving a SQLite restart, and the doc-mutation journal lines
+  (public put, restricted put with the allowlist count only, delete,
+  absent-delete) collected through the injected logger).
 - `test/setup.mjs` (46 checks): `runSetup` against a fake home dir — only the
   `agent-hub` key is touched, unrelated config preserved, backups created,
   idempotency (a re-run must report it changed NO file — backup-name counting
@@ -291,7 +299,7 @@ pnpm pack             # build + npm pack (publishing artifact)
   rejected), `~`/wildcard expansion, PATH probing (win32 PATHEXT vs POSIX
   semantics), config-path discovery, npm-global discovery incl. scoped dirs,
   os filtering, source priority.
-- `test/e2e.mjs` (35 checks): end-to-end against the REAL built CLI
+- `test/e2e.mjs` (36 checks): end-to-end against the REAL built CLI
   (`lib/cli.js`) spawned as a subprocess — /healthz, MCP sessions, SSE push
   timeliness (message reaches passive listeners before any poll), heartbeat
   via `--heartbeat-ms`, task/ack, broadcast, groups, SQLite persistence
@@ -300,7 +308,8 @@ pnpm pack             # build + npm pack (publishing artifact)
   ledger and mailbox: an uncommitted manual lease is handed out again with the
   same message id (and is not a dead-letter revival), an expired lease nobody
   ever reaped still comes back as ordinary queued mail, an `input-required`
-  task is still answerable after a restart, and `priority` order survives one.
+  task is still answerable after a restart, `priority` order survives one, and
+  a lone doc put with no other dirty event survives a hard kill.
   Hand-written and committed like the other suites.
 - Only the `test/*-entry.mjs` files are **esbuild outputs** of the `.ts`
   entries (`entry.ts`, `setup-entry.ts`, `ops-entry.ts`, `herdr-entry.ts`,

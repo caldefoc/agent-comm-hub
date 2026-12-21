@@ -36,7 +36,7 @@ export { HerdrCtl, type HerdrAgent, type HerdrPane, type HerdrRead, type HerdrSe
 export { RunnerRegistry, createRunner, validateRunnerConfig, DEFAULT_RUN_TIMEOUT_MS, MAX_RUN_NOTE_CHARS, type Runner, type RunnerConfig, type RunnerDeps, type RunRequest, type RunResult } from './runner.js'
 export { loadTokenFile, tokenTable, watchTokenFile, addToken, removeToken, readTokens, generateToken, type TokenIdentity, type TokenRole, type TokenTable, type TokenRowJson } from './auth.js'
 export { SQLiteStateStore, type PersistedState } from './persist.js'
-export { AgentHub, MAX_EVENTS, type HubEvent, type HubEventKind, type HubOptions, type PeerProfile, type PeerState, type HubStatus } from './hub.js'
+export { AgentHub, MAX_EVENTS, type HubEvent, type HubEventKind, type HubOptions, type DocMutationEvent, type PeerProfile, type PeerState, type HubStatus } from './hub.js'
 export { McpStreamableHttpServer, SessionRegistry, type McpTool } from './mcp-server.js'
 export { hubTools, present, autoRegisterPeer, sanitizePeerId, sanitizeAlias, type PresentedMessage } from './hub-tools.js'
 export * from './protocol.js'
@@ -45,7 +45,7 @@ export * from './protocol.js'
 export const SERVER_NAME = 'agent-comm-hub'
 
 /** Current package version (kept in sync with package.json). */
-export const SERVER_VERSION = '0.13.0'
+export const SERVER_VERSION = '0.14.0'
 
 /** Default bind address; keep loopback unless you know why not. */
 export const DEFAULT_HOST = '127.0.0.1'
@@ -562,6 +562,24 @@ export function startHub(config: Partial<HubConfig> = {}, log: HubLogger = conso
       if (dbStore === undefined) return
       dbDirty = true
       scheduleSave()
+    },
+    // Doc-mutation journaling: one info line per accepted put/delete, naming
+    // the actor and the doc. A restricted put carries the allowlist COUNT only
+    // (J1 — names would widen what a log reader learns); an idempotent delete
+    // of an absent doc is still an audit event (J2). J5: the mutation is its
+    // own persistence trigger — scheduleSave() flushes synchronously, so a
+    // lone doc write is durable before the tool ack instead of riding along on
+    // some unrelated flush.
+    onDocMutation: event => {
+      const acl = event.action === 'put' && (event.aclCount ?? 0) > 0
+        ? ` (restricted: ${event.aclCount} principals)` : ''
+      const absent = event.action === 'delete' && event.existed === false
+        ? ' (absent — no-op)' : ''
+      log.info(`doc ${event.action}: ${event.name} by ${event.from}${acl}${absent}`)
+      if (dbStore !== undefined) {
+        dbDirty = true
+        scheduleSave()
+      }
     },
     // The idle GC must never evict a peer whose session has a live SSE channel.
     isPeerLive: peerId => livePeersFor(registry).has(peerId),

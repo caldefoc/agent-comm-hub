@@ -2187,6 +2187,39 @@ try {
     }
   }
 
+  console.log('== doc-mutation journaling (Wave-7) ==')
+  {
+    const journalLines = []
+    const hubJ = startHub({ port: 19031, waitTimeoutMs: 2000, maxQueue: 10, historyLimit: 10, connectedWindowMs: 60_000, managerPeers: ['boss'] }, { info: m => { journalLines.push(m) }, warn: () => {} })
+    const jBase = 'http://127.0.0.1:19031/mcp'
+    try {
+      const boss = makeClient('boss', jBase)
+      const w7peer = makeClient('w7peer', jBase)
+      await Promise.all([boss.init(), w7peer.init()])
+      await Promise.all([boss.register('boss'), w7peer.register('w7peer')])
+
+      // The injected logger is the collector: everything the wiring logs at
+      // info level lands here, so the checks assert the FORMATTED journal
+      // lines, not raw console output.
+      const docLines = () => journalLines.filter(l => l.startsWith('doc '))
+
+      await boss.call('bridge_doc_put', { name: 'brief.md', text: 'fleet-visible brief' })
+      check('journal: a public put line names the actor', docLines().includes('doc put: brief.md by boss'), JSON.stringify(docLines()))
+
+      await boss.call('bridge_doc_put', { name: 'solo.md', text: 'restricted brief', visibleTo: ['w7peer'] })
+      // Exact-string match also proves J1: no principal name ever reaches the line.
+      check('journal: a restricted put line carries the allowlist COUNT only', docLines().includes('doc put: solo.md by boss (restricted: 1 principals)') && !docLines().some(l => l.includes('w7peer')), JSON.stringify(docLines()))
+
+      await boss.call('bridge_doc_delete', { name: 'brief.md' })
+      check('journal: a delete line names the actor', docLines().includes('doc delete: brief.md by boss'), JSON.stringify(docLines()))
+
+      await boss.call('bridge_doc_delete', { name: 'ghost.md' })
+      check('journal: an absent delete is still an audit event', docLines().includes('doc delete: ghost.md by boss (absent — no-op)'), JSON.stringify(docLines()))
+    } finally {
+      hubJ.close()
+    }
+  }
+
   console.log('== persistence (sqlite db) ==')
   const dbFile = `${tmpdir()}/hub-state-test-${Date.now()}.db`
   // Last message of the reply chain built before the restart — after the

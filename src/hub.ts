@@ -67,6 +67,22 @@ interface Waiter {
   batch?: boolean
 }
 
+/** One shared-document mutation, fired after the store accepts it. The wiring
+ *  in `src/index.ts` turns these into journal lines; tests collect them through
+ *  the callback instead of scraping console output. A boot restore
+ *  (`importDocs`) deliberately does NOT fire this — a restore is not a
+ *  mutation. */
+export interface DocMutationEvent {
+  action: 'put' | 'delete'
+  name: string
+  /** Actor: the peer id the mutation was attributed to (server-injected). */
+  from: string
+  /** Allowlist size at put time; 0 = fleet-visible. Omitted on deletes. */
+  aclCount?: number
+  /** Whether a delete actually removed a row; omitted on puts. */
+  existed?: boolean
+}
+
 export interface HubOptions {
   /** Maximum queued messages per peer; overflow drops the oldest. */
   maxQueue: number
@@ -113,6 +129,9 @@ export interface HubOptions {
   /** Called when a group channel changes (create/delete or a membership
    * edit) — the persistence hook for the remote-mode SQLite store. */
   onGroupsChanged?: () => void
+  /** Called after a shared document is written or deleted — the audit hook
+   * for doc-mutation journaling. Fires only on mutations the store accepted. */
+  onDocMutation?: (event: DocMutationEvent) => void
   /** Called when a task ledger row is created/updated (ack, timeout, delivery). */
   onTaskChanged?: (task: TaskRecord) => void
   /** Called when the idle GC evicts a peer. */
@@ -1699,6 +1718,7 @@ export class AgentHub {
       ...(principals !== undefined && principals.length > 0 ? { visibleTo: principals } : {}),
     }
     this.docs.set(name, record)
+    this.options.onDocMutation?.({ action: 'put', name, from, aclCount: record.visibleTo?.length ?? 0 })
     return record
   }
 
@@ -1767,8 +1787,12 @@ export class AgentHub {
       .sort((a, b) => b.updatedAt - a.updatedAt)
   }
 
-  deleteDoc(name: string): boolean {
-    return this.docs.delete(name)
+  /** Delete by name. `from` is the acting peer — the mutation is journalled
+   *  under it even when the delete is a no-op. */
+  deleteDoc(from: string, name: string): boolean {
+    const existed = this.docs.delete(name)
+    this.options.onDocMutation?.({ action: 'delete', name, from, existed })
+    return existed
   }
 
   /** Names of `docs` that some assignee of a `from`→`to` task could not read
