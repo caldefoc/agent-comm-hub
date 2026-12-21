@@ -104,7 +104,7 @@ export class SQLiteStateStore {
         id TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS docs (
-        name TEXT PRIMARY KEY, body TEXT NOT NULL, from_peer TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        name TEXT PRIMARY KEY, body TEXT NOT NULL, from_peer TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, visible_to TEXT
       );
     `)
     // Migrate pre-thread_id / pre-hop databases in place (additive, never
@@ -122,6 +122,12 @@ export class SQLiteStateStore {
     // Same idea for profiles: `card` arrived after the table existed.
     try {
       this.db.exec('ALTER TABLE profiles ADD COLUMN card TEXT')
+    } catch {
+      // column already present
+    }
+    // Same idea for docs: `visible_to` (the read allowlist) arrived in 0.13.0.
+    try {
+      this.db.exec('ALTER TABLE docs ADD COLUMN visible_to TEXT')
     } catch {
       // column already present
     }
@@ -186,10 +192,11 @@ export class SQLiteStateStore {
     }
     this.db.exec('DELETE FROM docs')
     const insertDoc = this.db.prepare(
-      'INSERT INTO docs (name, body, from_peer, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+      'INSERT INTO docs (name, body, from_peer, created_at, updated_at, visible_to) VALUES (?, ?, ?, ?, ?, ?)',
     )
     for (const doc of snapshot.docs) {
-      insertDoc.run(doc.name, doc.text, doc.from, doc.createdAt, doc.updatedAt)
+      const vis = Array.isArray(doc.visibleTo) && doc.visibleTo.length > 0 ? JSON.stringify(doc.visibleTo) : null
+      insertDoc.run(doc.name, doc.text, doc.from, doc.createdAt, doc.updatedAt, vis)
     }
     // Keep the ring bounded on disk too (headroom for concurrent readers).
     const row = this.db.prepare('SELECT COUNT(*) AS n FROM messages').get() as { n: number | bigint }
@@ -259,6 +266,18 @@ export class SQLiteStateStore {
       // broken name or body would poison every bridge_docs listing.
       if (typeof row.name !== 'string' || !DOC_NAME_PATTERN.test(row.name)) continue
       if (typeof row.body !== 'string' || row.body === '') continue
+      // A visible_to that does not decode to a string array is a corrupt ACL:
+      // skip the row rather than silently restoring the doc fleet-visible.
+      let visibleTo: string[] | undefined
+      if (typeof row.visible_to === 'string' && row.visible_to !== '') {
+        try {
+          const parsed = JSON.parse(row.visible_to) as unknown
+          if (!Array.isArray(parsed) || !parsed.every(p => typeof p === 'string')) continue
+          visibleTo = parsed
+        } catch {
+          continue
+        }
+      }
       docs.push({
         name: row.name,
         text: row.body,
@@ -266,6 +285,7 @@ export class SQLiteStateStore {
         from: typeof row.from_peer === 'string' && row.from_peer !== '' ? row.from_peer : 'hub',
         createdAt: typeof row.created_at === 'number' ? row.created_at : Date.now(),
         updatedAt: typeof row.updated_at === 'number' ? row.updated_at : Date.now(),
+        ...(visibleTo !== undefined ? { visibleTo } : {}),
       })
     }
     return { profiles, messages, mailboxes, groups, tasks, docs }

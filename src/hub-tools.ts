@@ -743,7 +743,7 @@ export function hubTools(hub: AgentHub, registry: SessionRegistry, options: HubT
           priority: priorityField(),
           ref: optStr('Optional: the task message id this one answers (makes it a re-delegation when the parent is a task; that chain is capped at 5 hops).'),
           expiresAt: int('Optional absolute epoch-ms deadline for DELIVERY (distinct from timeoutMs, which is the assignee\'s SLA after it arrives). A task still undelivered at that moment is dropped and counted as droppedExpired.'),
-          docs: { type: 'array', items: { type: 'string' }, description: 'Optional shared-document names (see bridge_docs / bridge_doc_get, max 8) the assignee is expected to read. Unknown names are refused AT SEND; the wake carries the names plus a read instruction.' },
+          docs: { type: 'array', items: { type: 'string' }, description: 'Optional shared-document names (see bridge_docs / bridge_doc_get, max 8) the assignee is expected to read. Unknown names — and names no assignee is allowed to read — are refused AT SEND; the wake carries the names plus a read instruction.' },
         },
         ['to', 'prompt'],
       ),
@@ -913,43 +913,46 @@ export function hubTools(hub: AgentHub, registry: SessionRegistry, options: HubT
     },
     {
       name: 'bridge_docs',
-      description: 'List the hub\'s SHARED DOCUMENTS (name, size, author, timestamps — no bodies). Every peer may read the list and fetch any document; only hub managers write or delete them. Tasks can attach documents by name (bridge_task `docs`), and such a wake names what to fetch here.',
+      description: 'List the SHARED DOCUMENTS you may read (name, size, author, timestamps, and `visibleTo` on restricted ones — no bodies). Documents are fleet-visible unless their author restricted them to named peers/groups; a doc you cannot read is simply not listed. Only hub managers write or delete documents. Tasks can attach documents by name (bridge_task `docs`), and such a wake names what to fetch here.',
       inputSchema: schema({}),
-      handler: wrap(true, async () => ({ docs: hub.listDocs() })),
+      handler: wrap(true, async (args, peer, sessionId) => ({ docs: hub.listDocs(peer ?? 'hub', isManagerCaller(registry, sessionId, peer, options)) })),
     },
     {
       name: 'bridge_doc_get',
-      description: 'Read one shared document (full text) by exact name. Every peer may read; names come from bridge_docs or from a task\'s attached docs.',
+      description: 'Read one shared document (full text) by exact name. Names come from bridge_docs or from a task\'s attached docs. A document you are not allowed to read reports exactly like a name that does not exist.',
       inputSchema: schema(
         {
           name: str('Document name, exactly as listed by bridge_docs.'),
         },
         ['name'],
       ),
-      handler: wrap(true, async (args) => {
+      handler: wrap(true, async (args, peer, sessionId) => {
         const name = String(args.name)
-        const doc = hub.getDoc(name)
+        const asManager = isManagerCaller(registry, sessionId, peer, options)
+        const doc = hub.getDoc(peer ?? 'hub', asManager, name)
         if (doc === undefined) {
-          const known = hub.listDocs().slice(0, 10).map(d => d.name)
-          throw new Error(`unknown document: ${name}${known.length > 0 ? ` (available: ${known.join(', ')}${hub.listDocs().length > 10 ? ', …' : ''})` : ' (the store is empty)'}`)
+          const visible = hub.listDocs(peer ?? 'hub', asManager)
+          const known = visible.slice(0, 10).map(d => d.name)
+          throw new Error(`unknown document: ${name}${known.length > 0 ? ` (available: ${known.join(', ')}${visible.length > 10 ? ', …' : ''})` : ' (the store is empty)'}`)
         }
         return { doc }
       }),
     },
     {
       name: 'bridge_doc_put',
-      description: 'Write (or overwrite) a shared document. REQUIRES hub manager rights. Plain text only: no control characters, ≤256 KB, name 1-64 chars of letters/digits/spaces/._- (e.g. "spec-v2.md"). Peers read it with bridge_doc_get; tasks attach it with bridge_task {docs}.',
+      description: 'Write (or overwrite) a shared document. REQUIRES hub manager rights. Plain text only: no control characters, ≤256 KB, name 1-64 chars of letters/digits/spaces/._- (e.g. "spec-v2.md"). Optional `visibleTo` restricts READING to listed peer/group ids (≤32, each must already be known to the hub); omitting it on an overwrite KEEPS the current allowlist, `visibleTo: []` makes the doc fleet-visible again. Peers read it with bridge_doc_get; tasks attach it with bridge_task {docs} — attaching requires every assignee to be allowed.',
       inputSchema: schema(
         {
           name: str('Document name (e.g. release-notes.md). Overwrites the document of the same name.'),
           text: str('Full document text (markdown is fine). Max 256 KB.'),
+          visibleTo: { type: 'array', items: { type: 'string' }, description: 'Optional read allowlist: peer ids and/or group ids (max 32). Omit = keep the doc\'s current allowlist; [] = fleet-visible.' },
         },
         ['name', 'text'],
       ),
       handler: wrap(true, async (args, peer, sessionId) => {
         requireManager(peer, 'writing shared documents', sessionId)
-        const doc = hub.putDoc(peer, String(args.name), String(args.text))
-        return { ok: true, doc: { name: doc.name, size: doc.size, from: doc.from, createdAt: doc.createdAt, updatedAt: doc.updatedAt } }
+        const doc = hub.putDoc(peer, String(args.name), String(args.text), Array.isArray(args.visibleTo) ? args.visibleTo.map(String) : undefined)
+        return { ok: true, doc: { name: doc.name, size: doc.size, from: doc.from, createdAt: doc.createdAt, updatedAt: doc.updatedAt, ...(doc.visibleTo !== undefined ? { visibleTo: doc.visibleTo } : {}) } }
       }),
     },
     {

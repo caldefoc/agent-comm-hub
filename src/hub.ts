@@ -17,6 +17,7 @@ import {
   HUB_PEER,
   KINDS,
   MAX_HOP,
+  MAX_DOC_PRINCIPALS,
   MAX_REPLY_CHAIN,
   PEER_ID_PATTERN,
   TERMINAL_TASK_STATUSES,
@@ -1145,8 +1146,8 @@ export class AgentHub {
       if (task.docs.length > MAX_TASK_DOCS) {
         throw new Error(`a task can attach at most ${MAX_TASK_DOCS} documents (got ${task.docs.length})`)
       }
-      const unknown = this.unknownDocs(task.docs)
-      if (unknown.length > 0) throw new Error(`unknown docs: ${unknown.join(', ')} (bridge_docs lists what exists)`)
+      const blocked = this.uncoveredDocs(from, to, task.docs)
+      if (blocked.length > 0) throw new Error(`unknown docs: ${blocked.join(', ')} (bridge_docs lists what exists)`)
       // The wake carries the names AND an explicit read line: adapters that only
       // print the prompt still tell the agent to fetch the documents.
       wake = { ...task, prompt: `${task.prompt}\n\nRead docs (bridge_doc_get): ${task.docs.join(', ')}` }
@@ -1659,8 +1660,15 @@ export class AgentHub {
 
   /** Write (or overwrite) one shared document. Authorization (manager rights) is
    *  a TOOL-layer concern, like every other identity rule; this method only owns
-   *  the store's integrity gates: name shape, text-only content, bounded size. */
-  putDoc(from: string, name: string, text: string): DocRecord {
+   *  the store's integrity gates: name shape, text-only content, bounded size,
+   *  and a well-formed `visibleTo` allowlist.
+   *
+   *  The allowlist rides the upsert: `undefined` keeps whatever the doc has
+   *  today (a text edit must never accidentally publish a restricted doc), an
+   *  explicit `[]` clears it to fleet-visible, and a non-empty list validates
+   *  every principal NOW — a typo would make the doc silently unreadable, which
+   *  is the worse failure. */
+  putDoc(from: string, name: string, text: string, visibleTo?: string[]): DocRecord {
     if (!DOC_NAME_PATTERN.test(name)) {
       throw new Error(`invalid doc name: ${name || '(empty)'} (expected letters/digits/spaces/._- , 1-64 chars)`)
     }
@@ -1679,6 +1687,7 @@ export class AgentHub {
     if (existing === undefined && this.docs.size >= MAX_DOCS) {
       throw new Error(`the document store is full (${MAX_DOCS} docs) — delete one with bridge_doc_delete first`)
     }
+    const principals = visibleTo === undefined ? existing?.visibleTo : this.validateDocPrincipals(visibleTo)
     const now = Date.now()
     const record: DocRecord = {
       name,
@@ -1687,19 +1696,74 @@ export class AgentHub {
       from,
       ...(existing !== undefined ? { createdAt: existing.createdAt } : { createdAt: now }),
       updatedAt: now,
+      ...(principals !== undefined && principals.length > 0 ? { visibleTo: principals } : {}),
     }
     this.docs.set(name, record)
     return record
   }
 
-  getDoc(name: string): DocRecord | undefined {
-    return this.docs.get(name)
+  /** D2: every `visibleTo` entry must resolve to a peer the hub knows (live,
+   *  parked, mailbox-owning, or profiled) or an existing group, on the peer-id
+   *  pattern, with the reserved ids excluded. Deduped, capped. Unknown entries
+   *  are refused at the write, never stored. */
+  private validateDocPrincipals(list: unknown): string[] {
+    if (!Array.isArray(list)) throw new Error('visibleTo must be an array of peer or group ids')
+    const out: string[] = []
+    for (const raw of list) {
+      const p = typeof raw === 'string' ? raw : String(raw)
+      if (!PEER_ID_PATTERN.test(p) || p === BROADCAST || p === HUB_PEER) {
+        throw new Error(`invalid visibleTo principal: ${p} (a peer or group id, not '${BROADCAST}'/'${HUB_PEER}')`)
+      }
+      if (!this.has(p) && !this.ownsMailbox(p) && this.profileOf(p) === undefined && !this.groups.has(p)) {
+        throw new Error(`unknown principal in visibleTo: ${p} (must be a known peer or an existing group)`)
+      }
+      if (!out.includes(p)) out.push(p)
+    }
+    if (out.length > MAX_DOC_PRINCIPALS) {
+      throw new Error(`visibleTo lists ${out.length} principals — the cap is ${MAX_DOC_PRINCIPALS} per document`)
+    }
+    return out
   }
 
-  /** Listing view: every doc except its body (bodies are fetched by name). */
-  listDocs(): DocSummary[] {
+  /** Read rule (D1): managers see everything (writes are manager-only, so the
+   *  writer is a manager anyway); a fleet-visible doc is visible to all; else
+   *  only a listed peer, or a member of a listed GROUP evaluated live — so
+   *  removing someone from the group revokes their read without touching the
+   *  doc. */
+  private canViewDoc(doc: DocRecord, viewer: string, asManager: boolean): boolean {
+    if (asManager) return true
+    const list = doc.visibleTo
+    if (list === undefined || list.length === 0) return true
+    if (list.includes(viewer)) return true
+    for (const p of list) {
+      const group = this.groups.get(p)
+      if (group !== undefined && group.members.includes(viewer)) return true
+    }
+    return false
+  }
+
+  /** One document as `viewer` may see it — `undefined` also for a doc that
+   *  EXISTS but is restricted from them (D1: non-existence and no-access read
+   *  identically, so a guessed name reveals nothing). */
+  getDoc(viewer: string, asManager: boolean, name: string): DocRecord | undefined {
+    const doc = this.docs.get(name)
+    return doc !== undefined && this.canViewDoc(doc, viewer, asManager) ? doc : undefined
+  }
+
+  /** Listing view for `viewer`: every readable doc except its body. Docs the
+   *  allowlist hides from them are not listed at all (D1). Restricted rows
+   *  carry their `visibleTo` so readers can see who CAN read them. */
+  listDocs(viewer: string, asManager: boolean): DocSummary[] {
     return [...this.docs.values()]
-      .map(d => ({ name: d.name, size: d.size, from: d.from, createdAt: d.createdAt, updatedAt: d.updatedAt }))
+      .filter(d => this.canViewDoc(d, viewer, asManager))
+      .map(d => ({
+        name: d.name,
+        size: d.size,
+        from: d.from,
+        createdAt: d.createdAt,
+        updatedAt: d.updatedAt,
+        ...(d.visibleTo !== undefined ? { visibleTo: [...d.visibleTo] } : {}),
+      }))
       .sort((a, b) => b.updatedAt - a.updatedAt)
   }
 
@@ -1707,9 +1771,17 @@ export class AgentHub {
     return this.docs.delete(name)
   }
 
-  /** Names the docs of `task` that do not exist in the store (empty = all fine). */
-  private unknownDocs(docs: readonly string[]): string[] {
-    return docs.filter(name => !this.docs.has(name))
+  /** Names of `docs` that some assignee of a `from`→`to` task could not read
+   *  after being delegated it — nonexistent OR restricted. Both answers use one
+   *  refusal (D1/D4): a denied delegation must not distinguish a typo from a
+   *  private document. */
+  private uncoveredDocs(from: string, to: string, docs: readonly string[]): string[] {
+    const assignees = this.resolveAssignees(from, to)
+    return docs.filter(name => {
+      const doc = this.docs.get(name)
+      if (doc === undefined) return true
+      return assignees.some(a => !this.canViewDoc(doc, a, false))
+    })
   }
 
   /** Snapshot of every document (persistence). Bodies included: the whole point
@@ -1731,6 +1803,15 @@ export class AgentHub {
       if (typeof d.text !== 'string' || d.text === '') continue
       if (/[\x00-\x08\x0B\x0C\x0E-\x1F]/.test(d.text)) continue
       if (Buffer.byteLength(d.text, 'utf8') > MAX_DOC_BYTES) continue
+      // visibleTo is shape-checked only: principals may have been dropped from
+      // the snapshot, and an unresolvable entry restricts rather than grants,
+      // so it is safe to keep. A malformed list would corrupt the read rule.
+      let visibleTo: string[] | undefined
+      if (d.visibleTo !== undefined) {
+        if (!Array.isArray(d.visibleTo) || d.visibleTo.length === 0 || d.visibleTo.length > MAX_DOC_PRINCIPALS) continue
+        if (!d.visibleTo.every(p => typeof p === 'string' && PEER_ID_PATTERN.test(p) && p !== BROADCAST && p !== HUB_PEER)) continue
+        visibleTo = d.visibleTo
+      }
       const from = this.importAckRef(d.from) ?? 'hub'
       this.docs.set(d.name, {
         name: d.name,
@@ -1739,6 +1820,7 @@ export class AgentHub {
         from,
         createdAt: typeof d.createdAt === 'number' ? d.createdAt : Date.now(),
         updatedAt: typeof d.updatedAt === 'number' ? d.updatedAt : Date.now(),
+        ...(visibleTo !== undefined ? { visibleTo } : {}),
       })
       count++
     }

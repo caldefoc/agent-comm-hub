@@ -209,6 +209,10 @@ export function App(): React.JSX.Element {
   const [docsList, setDocsList] = useState<DocRow[]>([])
   const [formDocName, setFormDocName] = useState('')
   const [formDocText, setFormDocText] = useState('')
+  // Visible-to chips: untouched = omit the arg (an overwrite keeps the doc's
+  // allowlist, hub D3); touched = send exactly what is selected, [] = public.
+  const [formDocVis, setFormDocVis] = useState<string[]>([])
+  const [docVisTouched, setDocVisTouched] = useState(false)
   const [uploadingDoc, setUploadingDoc] = useState(false)
   const [viewingDoc, setViewingDoc] = useState<{ name: string; text: string } | null>(null)
   const [pendingDocDelete, setPendingDocDelete] = useState<string | null>(null)
@@ -546,17 +550,26 @@ export function App(): React.JSX.Element {
     }
     setUploadingDoc(true)
     try {
-      await clientFor(endpoint, token).docPut(name, formDocText)
+      const base = docsList.find((d) => d.name === name)?.visibleTo ?? []
+      const changed = docVisTouched && formDocVis.join(' ') !== base.join(' ')
+      await clientFor(endpoint, token).docPut(name, formDocText, changed ? formDocVis : undefined)
       showToast({ title: t('docs.saved', { name }), status: 'success' })
       setFormDocName('')
       setFormDocText('')
+      setFormDocVis([])
+      setDocVisTouched(false)
       await refresh()
     } catch (error) {
       showToast({ title: t('docs.saveFailed'), description: messageOf(error), status: 'error' })
     } finally {
       setUploadingDoc(false)
     }
-  }, [clientFor, endpoint, formDocName, formDocText, refresh, showToast, token])
+  }, [clientFor, docVisTouched, docsList, endpoint, formDocName, formDocText, formDocVis, refresh, showToast, token])
+
+  // What the Visible-to chips currently show: the selection once touched,
+  // otherwise the allowlist the doc typed into the name field already has.
+  const docVisBase = docsList.find((d) => d.name === formDocName.trim())?.visibleTo ?? []
+  const docVisShown = docVisTouched ? formDocVis : docVisBase
 
   const pickDocFile = useCallback(
     async (file: File): Promise<void> => {
@@ -887,6 +900,18 @@ export function App(): React.JSX.Element {
         sortValue: (row) => row.size,
         cell: (row) => (
           <span className="cell-dim">{row.size >= 1024 ? `${(row.size / 1024).toFixed(1)} KB` : `${row.size} B`}</span>
+        ),
+      },
+      {
+        key: 'vis',
+        header: t('docs.colVis'),
+        width: '110px',
+        sortable: true,
+        sortValue: (row) => row.visibleTo?.length ?? 0,
+        cell: (row) => (
+          <span className="cell-dim" title={row.visibleTo?.join(', ')}>
+            {row.visibleTo === undefined ? t('docs.everyone') : t('docs.nPrincipals', { n: row.visibleTo.length })}
+          </span>
         ),
       },
       {
@@ -1327,6 +1352,38 @@ export function App(): React.JSX.Element {
                   spellCheck={false}
                   rows={3}
                 />
+                <div className="doc-chips doc-vis" title={t('docs.visHint')}>
+                  <span className="vis-label">{t('docs.visLabel')}</span>
+                  <button
+                    type="button"
+                    className={`doc-chip ${docVisShown.length === 0 ? 'on' : ''}`}
+                    onClick={() => {
+                      setDocVisTouched(true)
+                      setFormDocVis([])
+                    }}
+                  >
+                    {t('docs.everyone')}
+                  </button>
+                  {[...peers.map((p) => p.id), ...groups.map((g) => g.id)].map((pid) => (
+                    <button
+                      type="button"
+                      key={pid}
+                      className={`doc-chip ${groups.some((g) => g.id === pid) ? 'group ' : ''}${docVisShown.includes(pid) ? 'on' : ''}`}
+                      onClick={() => {
+                        setDocVisTouched(true)
+                        setFormDocVis(
+                          docVisShown.includes(pid)
+                            ? docVisShown.filter((x) => x !== pid)
+                            : docVisShown.length >= 32
+                              ? docVisShown
+                              : [...docVisShown, pid],
+                        )
+                      }}
+                    >
+                      {pid}
+                    </button>
+                  ))}
+                </div>
               </div>
             ) : null}
             <DataTable<DocRow>

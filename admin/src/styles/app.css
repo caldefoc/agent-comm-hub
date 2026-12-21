@@ -361,6 +361,22 @@
   border-bottom: 1px solid var(--line);
   background: var(--surface-2);
 }
+/* Visible-to row inside the docs upload form (Wave-6). */
+.doc-vis {
+  padding: 6px var(--space-3) 0;
+  border-bottom: none;
+  background: transparent;
+}
+.vis-label {
+  font-size: var(--fs-11);
+  color: var(--text-faint);
+  align-self: center;
+  margin-right: 2px;
+}
+.doc-chip.group::before {
+  content: '#';
+  opacity: 0.6;
+}
 .doc-chip {
   font: 500 var(--fs-11)/1 var(--font-mono);
   padding: 4px 8px;

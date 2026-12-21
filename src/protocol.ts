@@ -130,6 +130,11 @@ export interface TaskContent {
  *  name a document like "release notes v2.md". */
 export const DOC_NAME_PATTERN = /^[A-Za-z0-9._ -]{1,64}$/
 
+/** Largest `visibleTo` allowlist one document may carry. The list is validated
+ *  and deduped at write time; a cap keeps the field bounded in every listing,
+ *  the wake text, and the state file. */
+export const MAX_DOC_PRINCIPALS = 32
+
 /** One shared document. `text` is the whole payload: the store is for
  *  txt/md material, never binaries (the size cap + control-char gate keep it
  *  that way, and every reader gets the same string). */
@@ -142,6 +147,10 @@ export interface DocRecord {
   from: string
   createdAt: number
   updatedAt: number
+  /** Read allowlist: peer ids and/or group ids (the one `to` namespace).
+   *  Absent or empty = fleet-visible. A viewer outside the list must not learn
+   *  the document exists — reads report it exactly like an unknown name. */
+  visibleTo?: string[]
 }
 
 /** Listing view of a document: everything except the body. */

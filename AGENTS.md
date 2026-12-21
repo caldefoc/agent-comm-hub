@@ -28,7 +28,7 @@ Key facts:
   other. Same-name connections share one peer id (N:1) and one mailbox.
 - **Offline-tolerant**: messages queue per peer (max 200, oldest dropped) and
   are delivered on the next `bridge_wait`/`bridge_poll`.
-- Version `0.12.0`, Node ≥ 22, MIT license, npm name `agent-comm-hub`, package
+- Version `0.13.0`, Node ≥ 22, MIT license, npm name `agent-comm-hub`, package
   manager is **pnpm** (single-package repo; `pnpm-workspace.yaml` only carries
   the pnpm 10 `allowBuilds` approval for esbuild). The one exception is the
   `admin/` web-console workspace, which uses **npm** (its own
@@ -159,10 +159,19 @@ scripts/            # release-notes.mjs (drafts GitHub release notes from CHANGE
   terminal rows only (the whole ledger record; message history stays as the
   conversation record). The shared-document store: `bridge_doc_put` /
   `bridge_doc_delete` are manager-only, `bridge_docs` / `bridge_doc_get` are
-  open to every peer; caps are 100 docs hub-wide, 256 KB per text (plain text
-  only), and 8 doc names per task. `bridge_task { docs }` refuses unknown
-  names AT DELEGATION and appends a `Read docs (bridge_doc_get): …` line to
-  the delivered wake prompt — the ledger keeps the original prompt.
+  readable by every peer the doc allows; caps are 100 docs hub-wide, 256 KB per
+  text (plain text only), 8 doc names per task, and 32 principals per
+  `visibleTo`. A doc may carry a `visibleTo` allowlist of peer/group ids:
+  viewers outside it do not see the row in `bridge_docs` and their
+  `bridge_doc_get` fails with the byte-identical unknown-name error (existence
+  is private); managers and current group members of a listed group read
+  normally, and group membership is evaluated live so removal revokes. The
+  allowlist rides the upsert: omitting `visibleTo` keeps the current list,
+  `[]` clears it to fleet-visible. `bridge_task { docs }` refuses AT
+  DELEGATION any doc that is unknown OR not readable by EVERY assignee (the
+  refusal text is the unknown-docs text either way) and appends a
+  `Read docs (bridge_doc_get): …` line to the delivered wake prompt — the
+  ledger keeps the original prompt.
 - **Peer ids and group ids share one `to` namespace, mutually exclusive.** A
   group is resolved before a peer, so a group wearing a peer's id would turn
   every unicast to that peer into a fan-out (and every task into a group task).
@@ -189,8 +198,8 @@ pnpm install          # install dev deps (typescript, esbuild, @types/node only)
 pnpm typecheck        # tsc --noEmit (strict, ES2023, no emit)
 pnpm test             # build + build:test (esbuild), then node test/smoke.mjs
                       #   + test/setup.mjs + test/ops.mjs + test/herdr.mjs
-                      #   + test/discover.mjs + test/e2e.mjs → 488 checks
-                      #   (328+46+11+35+33+35)
+                      #   + test/discover.mjs + test/e2e.mjs → 510 checks
+                      #   (350+46+11+35+33+35)
 npm run build:admin   # admin/ (npm, not pnpm) → the single-file assets/admin.html
 pnpm run build        # esbuild → lib/{cli,index,setup}.js (zero-dependency bundle)
 pnpm pack             # build + npm pack (publishing artifact)
@@ -207,12 +216,12 @@ pnpm pack             # build + npm pack (publishing artifact)
   an **ubuntu / windows / macos matrix**, `pnpm install --frozen-lockfile` →
   `typecheck` → `test` → `pack` → upload the tarball as an artifact.
 - After any edit, run at least `pnpm typecheck` and the affected suite; before
-  merging, the full `pnpm test` must stay green (verified: 328/328 + 46/46 +
+  merging, the full `pnpm test` must stay green (verified: 350/350 + 46/46 +
   11/11 + 35/35 + 33/33 + 35/35 on Node 24 / Windows).
 
 ## Testing
 
-- `test/smoke.mjs` (328 checks): three simulated agents over real MCP sessions
+- `test/smoke.mjs` (350 checks): three simulated agents over real MCP sessions
   against a live `startHub()` — registration, duplicate rejection, rename,
   chat routing, sender-filtered waits, task+ack routing back to the original
   sender, task delivery bookkeeping (`deliveredMs` for both the waiter handoff
@@ -259,8 +268,11 @@ pnpm pack             # build + npm pack (publishing artifact)
   mutation (sender/manager edit + terminal-only delete, manager cancel of
   anyone's task, in-place rewrite of a queued wake vs a `from: "hub"` notice
   for a delivered one, and no `task_changed` on an edit) and the shared-document
-  store (manager-write / all-read gates, size and count caps, docs attached to
-  a wake, unknown names refused at delegation, docs surviving a SQLite restart).
+  store (manager-write / allowed-read gates, size and count caps, per-doc
+  `visibleTo` allowlists — invisible rows and byte-identical denials for
+  non-viewers, principal validation and the 32 cap, upsert preservation and
+  explicit clearing, live group-revoke, delegation coverage refusal, docs and
+  ACLs surviving a SQLite restart).
 - `test/setup.mjs` (46 checks): `runSetup` against a fake home dir — only the
   `agent-hub` key is touched, unrelated config preserved, backups created,
   idempotency (a re-run must report it changed NO file — backup-name counting

@@ -111,8 +111,8 @@ src/
 agents/             # per-agent config templates + registry.json + SKILL.md
                     #   (install-all.ps1 is a deprecated shim over `setup`)
 admin/              # web console workspace (Vite + React + Tailwind + beui)
-test/               # the six committed suites: smoke (328) + setup (46) + ops (11)
-                    #   + herdr (35) + discover (33) + e2e (35) = 488 checks
+test/               # the six committed suites: smoke (350) + setup (46) + ops (11)
+                    #   + herdr (35) + discover (33) + e2e (35) = 510 checks
 ```
 
 ## 6. Installing & syncing to agents
@@ -156,14 +156,16 @@ They coexist: ports 18763 vs 18764.
 
 ## 9. Facts
 
-- Version 0.12.0, Node ≥ 22, MIT, npm name `agent-comm-hub` reserved.
-- Test suite 328/328 smoke + 46/46 setup + 11/11 ops + 35/35 herdr + 33/33 discovery + 35/35 e2e (488): registration/rename/unregister (incl. the empty-`bridge_register` whoami no-op), routing, broadcast, ack routing,
+- Version 0.13.0, Node ≥ 22, MIT, npm name `agent-comm-hub` reserved.
+- Test suite 350/350 smoke + 46/46 setup + 11/11 ops + 35/35 herdr + 33/33 discovery + 35/35 e2e (510): registration/rename/unregister (incl. the empty-`bridge_register` whoami no-op), routing, broadcast, ack routing,
   task ledger (delivery timestamps, terminal lock, timeouts incl. multi-day SLAs),
   a reply chain that survives a restart, filtered waits (`statuses` / `terminalOnly`),
   ack authorisation (assignee only), drop reconciliation that leaves a task open,
   lease accounting and dead-letter bounds, task mutation (sender/manager edit,
   terminal-only delete, manager cancel-any, queued-wake rewrite vs delivered
-  notice) and the shared-document store (caps, gates, wake attachment, restart),
+  notice) and the shared-document store (caps, gates, per-doc `visibleTo`
+  allowlists with invisible denials for non-viewers, wake attachment incl.
+  assignee-coverage refusal, restart incl. the ACL),
   the peer/group id namespace,
   `task_changed` pushes, connect-time auto-registration, shared identity, SSE
   liveness, idle GC, error paths, control-tool argv passthrough, permission

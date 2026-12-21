@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.13.0 (2026-12-21)
+
+- **Per-document visibility (`visibleTo`).** A shared document can now name the
+  peers and groups allowed to read it (up to 32 principals, each validated AT THE
+  WRITE against known peers and existing groups — a typo is refused, never
+  stored). Everyone outside the allowlist sees nothing: `bridge_docs` omits the
+  row entirely and `bridge_doc_get` fails with the byte-identical unknown-name
+  error, so the existence of a private title stays private. Managers always read
+  and delete. Group entries resolve LIVE — removing a peer from the named group
+  revokes their read without touching the doc.
+- **The allowlist rides the upsert**: `bridge_doc_put` without `visibleTo` keeps
+  a doc's current list (a text edit can never accidentally publish), explicit
+  `visibleTo: []` clears it back to fleet-visible, and a new doc without it is
+  fleet-visible like today.
+- **Delegation-time coverage.** `bridge_task { docs }` additionally refuses any
+  restricted doc that not EVERY current assignee can read (a group `to:` means
+  every member), using the same `unknown docs:` refusal text — a guessed name
+  learns nothing. Later group changes never retroactively break a live task;
+  reads stay gated per doc.
+- **SQLite**: the `docs` table gains a `visible_to` column via a guarded
+  migration (the live VPS needs no manual step); a corrupt ACL row is skipped at
+  restore, never trusted. `bridge_export`/import payloads carry `visibleTo`
+  (additive — an older hub ignores it).
+- **Admin console**: the docs form gained a Visible-to chips multi-select
+  (peers + groups, empty = "Everyone", prefilled on overwrite, untouched = keep),
+  the docs table a visibility column (`Everyone` vs `n principals`), and the
+  delegate chips now simply list what the server allowed — no client-side ACL.
+- Tool count stays 45; the wake-message contract is untouched (no adapter
+  redeploy needed for this wave).
+
 ## 0.12.0 (2026-12-19)
 
 - **Task mutation authority: edit any live task, delete any finished one.**
